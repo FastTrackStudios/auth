@@ -317,6 +317,7 @@ where
         // several client libraries guess it.
         .route("/auth/jwt/jwks", get(jwks::<S>))
         .route("/oauth2/jwks.json", get(jwks::<S>))
+        .route("/auth/devices/statement", post(device_statement::<S>))
         .route(
             "/oauth2/authorize",
             get(authorize::<S>).post(authorize::<S>),
@@ -370,37 +371,75 @@ where
     }))
 }
 
-/// JWKS — deliberately **empty** while the engine signs with HS256.
+/// JWKS: the issuer's Ed25519 public keys (RFC 8037 `OKP` JWKs, `alg`
+/// `EdDSA`, `use` `sig`): the one signing now, its successor once listed
+/// (a day before it signs), and the retired ones until the last token
+/// they signed has expired. A relying party verifies access tokens with
+/// these, offline, and refreshes them when a token names a `kid` it does
+/// not know.
 ///
-/// architect-auth's JWT layer is symmetric (`Algorithm::HS256`,
-/// hardcoded). A JWKS is a set of *public* keys; the "public" half of an
-/// HS256 key is the signing secret itself. Publishing it here would hand
-/// every reader the power to mint tokens for every account.
-///
-/// So this endpoint returns a valid, empty key set. Relying parties must
-/// verify `id_tokens` by calling `/oauth2/userinfo`, or share the secret
-/// out of band (which is acceptable for first-party apps and not for
-/// anyone else). Asymmetric signing is the fix; see the crate docs.
-async fn jwks<S>(State(state): State<HttpState<S>>) -> Json<Value>
+/// The shared-secret (HS256) key tokens were signed with before is never
+/// published: `x-architect-auth-kids` names every key and its algorithm,
+/// for an operator, without key material.
+async fn jwks<S>(State(state): State<HttpState<S>>) -> Result<Response, ApiError>
 where
     S: AuthStorage,
 {
-    let descriptors = state.auth.jwt_key_set();
-    // Reported so an operator can see which kids exist and which is
-    // active, without any key material.
-    let kids: Vec<Value> = descriptors
+    let key_set = state.auth.jwt_key_set().await?;
+    let kids: Vec<Value> = key_set
         .keys
         .iter()
         .map(|key| json!({ "kid": key.kid, "alg": key.alg, "active": key.active }))
         .collect();
-    Json(json!({
-        "keys": [],
-        "x-architect-auth-note":
-            "This issuer signs with HS256 (symmetric). Publishing key material here \
-             would disclose the signing secret, so the key set is empty by design. \
-             Verify tokens via the userinfo endpoint.",
-        "x-architect-auth-kids": kids,
-    }))
+    let keys: Vec<&Value> = key_set
+        .keys
+        .iter()
+        .filter_map(|key| key.public_jwk.as_ref())
+        .collect();
+    Ok((
+        // Short enough that a successor (listed a day ahead) is always
+        // seen in time; long enough that verifiers do not hammer it.
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(json!({
+            "keys": keys,
+            "x-architect-auth-kids": kids,
+        })),
+    )
+        .into_response())
+}
+
+/// `POST /auth/devices/statement` `{ "public_key": "<Ed25519 key>" }`
+/// (an iroh node id: 64 hex or 43 base64url characters), with the
+/// person's access token (or session token) as `Authorization: Bearer`:
+/// a device statement (drive#183), a JWT signed with the JWKS's keys
+/// saying the account vouches for that device key, with its orgs and
+/// roles. A bearer only: a cookie would let any page the person visits
+/// have their account vouch for a key of its choosing.
+async fn device_statement<S>(
+    State(state): State<HttpState<S>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError>
+where
+    S: AuthStorage,
+{
+    let token =
+        bearer(&headers).ok_or_else(|| ApiError::from(AuthFlowError::InvalidCredentials))?;
+    let public_key = body
+        .get("public_key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ApiError::from(AuthFlowError::InvalidInput("public_key is required".into()))
+        })?;
+    let statement = state
+        .auth
+        .issue_device_statement(&token, public_key)
+        .await?;
+    Ok(Json(json!({
+        "statement": statement.statement,
+        "kid": statement.kid,
+        "expires_at": statement.expires_at.to_rfc3339(),
+    })))
 }
 
 /// The authorization endpoint.

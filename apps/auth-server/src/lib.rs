@@ -32,7 +32,8 @@
 //! | `POST /auth/devices/<method>` | `DeviceService` as HTTP+JSON — an account's devices and the org they share |
 //! | `/.well-known/openid-configuration` | OIDC discovery |
 //! | `/oauth2/{authorize,token,userinfo}` | OIDC provider |
-//! | `/auth/jwt/jwks` | key set (see the caveat below) |
+//! | `/auth/jwt/jwks` (alias `/oauth2/jwks.json`) | the Ed25519 public keys access tokens are signed with |
+//! | `POST /auth/devices/statement` | a device statement: the account vouches for a device key (drive#183) |
 //! | `/auth/social/{github,google,tone3000}/{start,callback}` | social sign-in and account linking |
 //! | `/auth/accounts`, `/auth/accounts/{provider}/unlink` | linked accounts |
 //! | `/oauth2/linked-token` | a linked GitHub token for a relying party (see [`social`]) |
@@ -46,12 +47,13 @@
 //!
 //! # Known limitations
 //!
-//! **JWT signing is symmetric.** The engine hardcodes `HS256`, so there
-//! is no public key to publish and `/auth/jwt/jwks` returns an empty key
-//! set by design — see [`http`]. First-party relying parties can verify
-//! through `/oauth2/userinfo`; a genuine third-party RP cannot verify an
-//! `id_token` offline until the engine grows RS256/ES256 support. That is
-//! a change in `auth/src/flows.rs`, not here.
+//! **Tokens are signed `EdDSA` (Ed25519).** The keys live in the database,
+//! sealed with `AUTH_SECRET` (`architect_auth::signing_keys`), rotate on
+//! their own (a new key is published a day before it signs; an old one
+//! stays published until its last token has expired), and are published
+//! at `/auth/jwt/jwks`, so a relying party verifies tokens offline. Tokens
+//! signed HS256 before the switch verify until `AUTH_JWT_ACCEPT_HS256` is
+//! turned off.
 //!
 //! **The wire surface is what the traits declare.** `architect-auth`'s
 //! engine speaks ~150 commands; the three `#[auth_macros::service]` traits

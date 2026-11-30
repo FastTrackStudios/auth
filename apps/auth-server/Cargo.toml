@@ -50,6 +50,10 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# Verifying the issuer's tokens the way a relying party does: a generic
+# JWT library over the published JWKS, and raw Ed25519.
+jsonwebtoken.workspace = true
+ring.workspace = true
 hex.workspace = true
 k256.workspace = true
 sha3.workspace = true

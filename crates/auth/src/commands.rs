@@ -362,7 +362,14 @@ pub struct JwtVerification {
     pub claims: JwtClaims,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A session JWT's claims.
+///
+/// On the wire the registered claims and every
+/// `extra` claim sit side by side at the top level (`client_id`,
+/// `token_use`, `orgs`, …), as any JWT library expects. Tokens signed
+/// before `EdDSA` nested the extras under one `extra` claim; they still
+/// read, into the same [`Self::extra`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JwtClaims {
     pub iss: String,
     pub aud: String,
@@ -371,6 +378,74 @@ pub struct JwtClaims {
     pub iat: i64,
     pub exp: i64,
     pub extra: Option<serde_json::Value>,
+}
+
+/// The claims [`JwtClaims`] owns, which an `extra` claim can never set
+/// (`extra` is the old nesting, `nbf`/`jti` the registered claims it
+/// does not set).
+pub const REGISTERED_JWT_CLAIMS: &[&str] = &[
+    "iss", "aud", "sub", "sid", "iat", "exp", "nbf", "jti", "extra",
+];
+
+impl serde::Serialize for JwtClaims {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("iss", &self.iss)?;
+        map.serialize_entry("aud", &self.aud)?;
+        map.serialize_entry("sub", &self.sub)?;
+        map.serialize_entry("sid", &self.sid)?;
+        map.serialize_entry("iat", &self.iat)?;
+        map.serialize_entry("exp", &self.exp)?;
+        match &self.extra {
+            Some(serde_json::Value::Object(extra)) => {
+                for (name, value) in extra {
+                    if !REGISTERED_JWT_CLAIMS.contains(&name.as_str()) {
+                        map.serialize_entry(name, value)?;
+                    }
+                }
+            }
+            // Not an object: it has no names to flatten, so it keeps the
+            // old nesting.
+            Some(other) => map.serialize_entry("extra", other)?,
+            None => {}
+        }
+        map.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for JwtClaims {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut claims = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut text = |name: &'static str| match claims.remove(name) {
+            Some(serde_json::Value::String(value)) => Ok(value),
+            _ => Err(D::Error::custom(format!("`{name}` must be a string"))),
+        };
+        let (iss, aud, sub, sid) = (text("iss")?, text("aud")?, text("sub")?, text("sid")?);
+        let mut number = |name: &'static str| {
+            claims
+                .remove(name)
+                .and_then(|value| value.as_i64())
+                .ok_or_else(|| D::Error::custom(format!("`{name}` must be an integer")))
+        };
+        let (iat, exp) = (number("iat")?, number("exp")?);
+        let nested = claims.remove("extra").filter(|value| !value.is_null());
+        let extra = if claims.is_empty() {
+            nested
+        } else {
+            Some(serde_json::Value::Object(claims))
+        };
+        Ok(Self {
+            iss,
+            aud,
+            sub,
+            sid,
+            iat,
+            exp,
+            extra,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,7 +457,12 @@ pub struct JwtKeySet {
 pub struct JwtKeyDescriptor {
     pub kid: String,
     pub alg: String,
+    /// Whether it signs now. A listed key that does not is a successor
+    /// published ahead of use, or a retired one kept for its tokens.
     pub active: bool,
+    /// The public JWK (`EdDSA` keys only; a shared-secret key has none
+    /// it may show).
+    pub public_jwk: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

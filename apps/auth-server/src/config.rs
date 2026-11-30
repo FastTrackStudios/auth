@@ -45,6 +45,17 @@ pub struct ServerConfig {
     /// Session lifetime in seconds.
     #[config(default = 60 * 60 * 24 * 30)]
     pub session_ttl_seconds: i64,
+    /// How long an OIDC access token (and id token) lives, in seconds.
+    /// A relying party that verifies tokens itself cannot see a removed
+    /// member or a revoked sign-in before the token expires, so this
+    /// bounds how stale its answer can be.
+    #[config(default = 60 * 60)]
+    pub oidc_access_token_ttl_seconds: i64,
+    /// Whether access tokens signed HS256 (before `EdDSA`) still verify.
+    /// Turn off once the longest-lived of them (a session's lifetime
+    /// after the switch) has expired.
+    #[config(env = "AUTH_JWT_ACCEPT_HS256", default = true)]
+    pub jwt_accept_hs256: bool,
     /// Whether a fresh account must verify its email before it can sign
     /// in. Off by default so a first deploy is usable before SMTP is
     /// wired up.
@@ -423,6 +434,8 @@ impl ServerConfig {
             base_url: "http://localhost:8080".into(),
             oidc_issuer: None,
             session_ttl_seconds: 60 * 60 * 24 * 30,
+            oidc_access_token_ttl_seconds: 60 * 60,
+            jwt_accept_hs256: true,
             require_email_verification: false,
             passkey_rp_id: None,
             cors_origins: Vec::new(),

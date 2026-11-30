@@ -186,6 +186,8 @@ pub fn build_engine<S>(config: &ServerConfig, storage: S) -> eyre::Result<Archit
         .base_url(config.base_url.clone())
         .oidc_issuer(config.issuer().to_owned())
         .session_ttl_seconds(config.session_ttl_seconds)
+        .oidc_access_token_ttl_seconds(config.oidc_access_token_ttl_seconds)
+        .jwt_accept_hs256(config.jwt_accept_hs256)
         .email_password_enabled(true)
         .require_email_verification(config.require_email_verification)
         .oidc_allow_dynamic_client_registration(config.oidc_allow_dynamic_client_registration)
