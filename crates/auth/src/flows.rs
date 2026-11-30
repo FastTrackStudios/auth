@@ -7876,7 +7876,11 @@ pub mod email_password {
                 })
                 .await
                 .expect("issue jwt");
-            assert_eq!(token.key_id, "v2");
+            // Signed EdDSA with the ring's key, never a shared secret.
+            let header = jsonwebtoken::decode_header(&token.token).expect("header");
+            assert_eq!(header.alg, jsonwebtoken::Algorithm::EdDSA);
+            assert_eq!(header.kid.as_deref(), Some(token.key_id.as_str()));
+            assert_ne!(token.key_id, "v2");
 
             let verified = auth
                 .verify_jwt(VerifyJwt {
@@ -7910,15 +7914,20 @@ pub mod email_password {
                 Err(AuthFlowError::InvalidCredentials)
             ));
 
-            let key_set = auth.jwt_key_set();
-            assert_eq!(key_set.keys.len(), 2);
-            assert!(key_set.keys.iter().any(|key| key.kid == "v2" && key.active));
-            assert!(
-                key_set
-                    .keys
-                    .iter()
-                    .any(|key| key.kid == "v1" && !key.active)
-            );
+            let key_set = auth.jwt_key_set().await.expect("key set");
+            assert_eq!(key_set.keys.len(), 3);
+            assert!(key_set.keys.iter().any(|key| key.kid == token.key_id
+                && key.alg == "EdDSA"
+                && key.active
+                && key.public_jwk.is_some()));
+            // The shared-secret keys of old tokens: named, never shown,
+            // never signing.
+            for kid in ["v2", "v1"] {
+                assert!(key_set.keys.iter().any(|key| key.kid == kid
+                    && key.alg == "HS256"
+                    && !key.active
+                    && key.public_jwk.is_none()));
+            }
 
             auth.sign_out(SignOut {
                 token: bundle.token.clone(),
@@ -7965,6 +7974,239 @@ pub mod email_password {
                     .await,
                 Err(AuthFlowError::InvalidCredentials)
             ));
+        }
+
+        async fn signed_in(auth: &ArchitectAuth<MemoryStorage>, email: &str) -> String {
+            auth.create_email_password_user(CreateEmailPasswordUser {
+                email: email.into(),
+                password: "correct horse battery staple".into(),
+                name: None,
+                username: None,
+                image: None,
+                metadata_json: None,
+                ip_address: None,
+                user_agent: None,
+            })
+            .await
+            .expect("create user")
+            .token
+        }
+
+        async fn jwt(auth: &ArchitectAuth<MemoryStorage>, session: &str) -> crate::JwtToken {
+            auth.issue_jwt(IssueJwt {
+                session_token: session.into(),
+                audience: None,
+                expires_in_seconds: Some(600),
+                claims_json: None,
+            })
+            .await
+            .expect("issue jwt")
+        }
+
+        async fn verifies(auth: &ArchitectAuth<MemoryStorage>, token: &str) -> bool {
+            auth.verify_jwt(VerifyJwt {
+                token: token.into(),
+                audience: None,
+            })
+            .await
+            .is_ok()
+        }
+
+        /// `(kid, active)` of every `EdDSA` key the key set lists.
+        async fn listed(auth: &ArchitectAuth<MemoryStorage>) -> Vec<(String, bool)> {
+            auth.jwt_key_set()
+                .await
+                .expect("key set")
+                .keys
+                .into_iter()
+                .filter(|key| key.alg == "EdDSA")
+                .map(|key| (key.kid, key.active))
+                .collect()
+        }
+
+        // r[verify auth.jwt.rotation]
+        // r[verify auth.jwt.jwks]
+        #[tokio::test]
+        async fn a_new_key_is_published_before_it_signs_and_the_old_one_verifies_after() {
+            // Seconds instead of a month and a day: a key signs for 3 s,
+            // its successor is listed 2 s ahead.
+            let auth = ArchitectAuth::builder()
+                .secret("a-secret-at-least-32-bytes-long!!")
+                .jwt_rotation(crate::signing_keys::RotationPolicy {
+                    signs_for_seconds: 3,
+                    published_ahead_seconds: 2,
+                    listed_after_seconds: 3600,
+                })
+                .storage(MemoryStorage::default())
+                .build()
+                .expect("build auth");
+            let session = signed_in(&auth, "rotation@example.com").await;
+            let first = jwt(&auth, &session).await;
+            assert_eq!(listed(&auth).await, [(first.key_id.clone(), true)]);
+
+            // Within two seconds of its end the successor is listed, and
+            // not yet signing.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let successor = loop {
+                let keys = listed(&auth).await;
+                if let Some((kid, active)) = keys.iter().find(|(kid, _)| *kid != first.key_id) {
+                    break (kid.clone(), *active, keys.clone());
+                }
+                assert!(std::time::Instant::now() < deadline, "no successor listed");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            };
+            let (next_kid, next_active, keys) = successor;
+            if !next_active {
+                assert!(keys.contains(&(first.key_id.clone(), true)));
+                assert_eq!(jwt(&auth, &session).await.key_id, first.key_id);
+            }
+
+            // Then it signs, and the first key's token still verifies.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let second = loop {
+                let token = jwt(&auth, &session).await;
+                if token.key_id == next_kid {
+                    break token;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the successor never signed"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            };
+            assert!(verifies(&auth, &first.token).await);
+            assert!(verifies(&auth, &second.token).await);
+            let keys = listed(&auth).await;
+            assert!(keys.contains(&(first.key_id.clone(), false)), "{keys:?}");
+            assert!(keys.contains(&(next_kid, true)), "{keys:?}");
+        }
+
+        #[tokio::test]
+        async fn the_key_ring_is_kept_sealed_in_storage_and_shared_by_every_instance() {
+            let storage = MemoryStorage::default();
+            let build = |storage: MemoryStorage| {
+                ArchitectAuth::builder()
+                    .secret("a-secret-at-least-32-bytes-long!!")
+                    .storage(storage)
+                    .build()
+                    .expect("build auth")
+            };
+            let one = build(storage.clone());
+            let session = signed_in(&one, "ring@example.com").await;
+            let token = jwt(&one, &session).await;
+
+            // Another instance (or the same one restarted) over the same
+            // database: the same key, so the same tokens verify.
+            let two = build(storage.clone());
+            assert!(verifies(&two, &token.token).await);
+            assert_eq!(listed(&two).await, listed(&one).await);
+            assert_eq!(jwt(&two, &session).await.key_id, token.key_id);
+            assert_eq!(
+                storage.verifications_named(crate::signing_keys::RING_IDENTIFIER),
+                1
+            );
+
+            // Sealed with the server secret: the row alone is no key, and a
+            // server with another secret refuses to sign rather than
+            // starting a ring of its own.
+            let record = storage
+                .find_latest_verification_by_identifier(crate::signing_keys::RING_IDENTIFIER)
+                .await
+                .expect("read")
+                .expect("a ring");
+            assert!(!record.value_hash.contains("\"pkcs8\""));
+            assert!(!record.value_hash.contains(&token.key_id));
+            let other = ArchitectAuth::builder()
+                .secret("another-secret-at-least-32-bytes!!")
+                .storage(storage.clone())
+                .build()
+                .expect("build auth");
+            let other_session = signed_in(&other, "other@example.com").await;
+            assert!(matches!(
+                other
+                    .issue_jwt(IssueJwt {
+                        session_token: other_session,
+                        audience: None,
+                        expires_in_seconds: None,
+                        claims_json: None,
+                    })
+                    .await,
+                Err(AuthFlowError::Internal(_))
+            ));
+        }
+
+        // r[verify auth.jwt.vouched-claims]
+        #[tokio::test]
+        async fn a_session_holder_cannot_mint_what_the_issuer_vouches_for() {
+            let auth = auth();
+            let session = signed_in(&auth, "mint@example.com").await;
+            for name in [
+                "orgs",
+                "email",
+                "email_verified",
+                "cnf",
+                "sub",
+                "iss",
+                "exp",
+                "extra",
+            ] {
+                let minted = auth
+                    .issue_jwt(IssueJwt {
+                        session_token: session.clone(),
+                        audience: None,
+                        expires_in_seconds: None,
+                        claims_json: Some(format!(r#"{{"{name}":"x"}}"#)),
+                    })
+                    .await;
+                assert!(
+                    matches!(minted, Err(AuthFlowError::InvalidInput(_))),
+                    "{name}: {minted:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn claims_are_flat_on_the_wire_and_the_old_nesting_still_reads() {
+            let claims = crate::JwtClaims {
+                iss: "i".into(),
+                aud: "a".into(),
+                sub: "s".into(),
+                sid: "d".into(),
+                iat: 1,
+                exp: 2,
+                extra: Some(serde_json::json!({ "token_use": "access", "sub": "forged" })),
+            };
+            let wire = serde_json::to_value(&claims).expect("serialize");
+            assert_eq!(wire["token_use"], "access");
+            assert_eq!(
+                wire["sub"], "s",
+                "an extra never overrides a registered claim"
+            );
+            assert!(wire.get("extra").is_none());
+            let read: crate::JwtClaims = serde_json::from_value(wire).expect("deserialize");
+            assert_eq!(
+                read.extra,
+                Some(serde_json::json!({ "token_use": "access" }))
+            );
+
+            let old = serde_json::json!({
+                "iss": "i", "aud": "a", "sub": "s", "sid": "d", "iat": 1, "exp": 2,
+                "extra": { "token_use": "access", "grant": "g" },
+            });
+            let read: crate::JwtClaims = serde_json::from_value(old).expect("old shape");
+            assert_eq!(
+                read.extra,
+                Some(serde_json::json!({ "token_use": "access", "grant": "g" }))
+            );
+            let none = serde_json::json!({
+                "iss": "i", "aud": "a", "sub": "s", "sid": "d", "iat": 1, "exp": 2, "extra": null,
+            });
+            assert_eq!(
+                serde_json::from_value::<crate::JwtClaims>(none)
+                    .expect("null")
+                    .extra,
+                None
+            );
         }
 
         // r[verify auth.oidc.discovery]
@@ -8102,8 +8344,15 @@ pub mod email_password {
                 .expect("refresh token");
             assert_eq!(refreshed.scope, "openid profile email offline_access");
 
-            let key_set = auth.jwt_key_set();
-            assert_eq!(key_set.keys.len(), 1);
+            let key_set = auth.jwt_key_set().await.expect("key set");
+            assert_eq!(
+                key_set
+                    .keys
+                    .iter()
+                    .filter(|key| key.alg == "EdDSA" && key.active)
+                    .count(),
+                1
+            );
         }
 
         // r[verify auth.oidc.pkce]
@@ -13831,13 +14080,13 @@ pub mod magic_link {
 pub mod jwt {
     use auth_proto::AuthFlowError;
     use chrono::Utc;
-    use jsonwebtoken::{
-        Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
-    };
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 
     use crate::{
         ArchitectAuth, AuthStorage, IssueJwt, JwtClaims, JwtKeyDescriptor, JwtKeySet, JwtToken,
-        JwtVerification, VerifyJwt, commands::CurrentSession,
+        JwtVerification, VerifyJwt,
+        commands::{CurrentSession, REGISTERED_JWT_CLAIMS},
+        signing_keys::SIGNING_ALG,
     };
 
     const DEFAULT_JWT_TTL_SECONDS: i64 = 900;
@@ -13846,6 +14095,12 @@ pub mod jwt {
     /// tells an access token from an id token or a JWT minted by
     /// [`ArchitectAuth::issue_jwt`], and which grant it belongs to.
     pub(crate) const RESERVED_CLAIMS: &[&str] = &["client_id", "token_use", "grant"];
+
+    /// Claims the issuer vouches for from its own records (who the person
+    /// is, which orgs they are in, which device key is theirs): a relying
+    /// party that verifies a token offline takes them as true, so no
+    /// session holder may set them.
+    pub(crate) const VOUCHED_CLAIMS: &[&str] = &["orgs", "email", "email_verified", "cnf"];
 
     impl<S> ArchitectAuth<S>
     where
@@ -13864,13 +14119,16 @@ pub mod jwt {
                 .transpose()?;
             // The claims that make an OIDC token what it is are the code
             // flow's alone (`issue_oidc_tokens`): a session holder cannot
-            // mint a token that passes for one.
+            // mint a token that passes for one, nor one that says what
+            // only the issuer may (a registered claim, an org, an email).
             if let Some(reserved) = extra
                 .as_ref()
                 .and_then(serde_json::Value::as_object)
                 .and_then(|claims| {
                     RESERVED_CLAIMS
                         .iter()
+                        .chain(VOUCHED_CLAIMS)
+                        .chain(REGISTERED_JWT_CLAIMS)
                         .find(|name| claims.contains_key(**name))
                 })
             {
@@ -13903,18 +14161,24 @@ pub mod jwt {
                     token: session_token,
                 })
                 .await?;
-            let key = self
-                .config
-                .jwt
-                .keys
-                .iter()
-                .find(|key| key.id == self.config.jwt.active_key_id)
-                .ok_or_else(|| AuthFlowError::Internal("active JWT key missing".into()))?;
+            self.sign_bundle_jwt(&bundle, audience, expires_in_seconds, extra)
+                .await
+        }
+
+        /// [`Self::sign_session_jwt`] for a session already read. Signed
+        /// `EdDSA` with the key that signs now, its `kid` in the header.
+        pub(crate) async fn sign_bundle_jwt(
+            &self,
+            bundle: &auth_proto::AuthSessionBundle,
+            audience: Option<String>,
+            expires_in_seconds: Option<i64>,
+            extra: Option<serde_json::Value>,
+        ) -> Result<JwtToken, AuthFlowError> {
             let now = Utc::now();
             let expires_at =
                 crate::expiry::after(now, expires_in_seconds.unwrap_or(DEFAULT_JWT_TTL_SECONDS))
                     .min(bundle.session.expires_at);
-            let claims = JwtClaims {
+            let claims = crate::JwtClaims {
                 iss: self.config.jwt.issuer.clone(),
                 aud: audience.unwrap_or_else(|| self.config.jwt.audience.clone()),
                 sub: bundle.user.id.to_string(),
@@ -13923,19 +14187,45 @@ pub mod jwt {
                 exp: expires_at.timestamp(),
                 extra,
             };
-            let mut header = Header::new(Algorithm::HS256);
-            header.kid = Some(key.id.clone());
-            let token = encode(
-                &header,
-                &claims,
-                &EncodingKey::from_secret(key.secret.as_bytes()),
-            )
-            .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
+            let signed = self.sign_with_current_key(None, &claims).await?;
             Ok(JwtToken {
-                token,
-                key_id: key.id.clone(),
+                token: signed.token,
+                key_id: signed.kid,
                 expires_at,
             })
+        }
+
+        /// The key and the one algorithm a token named by `header` may
+        /// verify with: `EdDSA` with a listed key, or (while
+        /// `accept_hs256`) HS256 with a shared-secret key, by `kid`.
+        /// Anything else (`none`, another algorithm, an unknown `kid`, a
+        /// `kid` of one family under the other's `alg`) has no key.
+        async fn verifying_key(
+            &self,
+            header: &jsonwebtoken::Header,
+        ) -> Result<Option<(DecodingKey, Algorithm)>, AuthFlowError> {
+            let Some(kid) = header.kid.as_deref() else {
+                return Ok(None);
+            };
+            match header.alg {
+                Algorithm::EdDSA => Ok(match self.listed_key(kid).await? {
+                    Some(key) => Some((key.decoding_key()?, Algorithm::EdDSA)),
+                    None => None,
+                }),
+                Algorithm::HS256 if self.config.jwt.accept_hs256 => Ok(self
+                    .config
+                    .jwt
+                    .keys
+                    .iter()
+                    .find(|key| key.id == kid)
+                    .map(|key| {
+                        (
+                            DecodingKey::from_secret(key.secret.as_bytes()),
+                            Algorithm::HS256,
+                        )
+                    })),
+                _ => Ok(None),
+            }
         }
 
         // r[impl auth.jwt.verify]
@@ -13943,18 +14233,16 @@ pub mod jwt {
         // r[impl auth.jwt.issuer-audience]
         // r[impl auth.jwt.revoked-session]
         // r[impl auth.jwt.rotation]
+        // r[impl auth.jwt.algorithms]
         pub async fn verify_jwt(&self, input: VerifyJwt) -> Result<JwtVerification, AuthFlowError> {
             let header =
                 decode_header(&input.token).map_err(|_| AuthFlowError::InvalidCredentials)?;
-            let key_id = header.kid.ok_or(AuthFlowError::InvalidCredentials)?;
-            let key = self
-                .config
-                .jwt
-                .keys
-                .iter()
-                .find(|key| key.id == key_id)
+            let (key, algorithm) = self
+                .verifying_key(&header)
+                .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            let mut validation = Validation::new(Algorithm::HS256);
+            // One algorithm, the key's own: the header cannot pick another.
+            let mut validation = Validation::new(algorithm);
             validation.leeway = 0;
             validation.set_issuer(&[self.config.jwt.issuer.as_str()]);
             let audience = input
@@ -13962,12 +14250,8 @@ pub mod jwt {
                 .as_deref()
                 .unwrap_or(self.config.jwt.audience.as_str());
             validation.set_audience(&[audience]);
-            let token_data = decode::<JwtClaims>(
-                &input.token,
-                &DecodingKey::from_secret(key.secret.as_bytes()),
-                &validation,
-            )
-            .map_err(|_| AuthFlowError::InvalidCredentials)?;
+            let token_data = decode::<JwtClaims>(&input.token, &key, &validation)
+                .map_err(|_| AuthFlowError::InvalidCredentials)?;
 
             let user_id: uuid::Uuid = token_data
                 .claims
@@ -13992,21 +14276,32 @@ pub mod jwt {
             })
         }
 
+        /// Every key a token may verify with: the published `EdDSA` keys
+        /// (the one signing `active`, each with its public JWK), then the
+        /// shared-secret keys of old tokens (no key material) while they
+        /// are accepted.
         // r[impl auth.jwt.jwks]
-        pub fn jwt_key_set(&self) -> JwtKeySet {
-            JwtKeySet {
-                keys: self
-                    .config
-                    .jwt
-                    .keys
-                    .iter()
-                    .map(|key| JwtKeyDescriptor {
-                        kid: key.id.clone(),
-                        alg: "HS256".into(),
-                        active: key.id == self.config.jwt.active_key_id,
-                    })
-                    .collect(),
+        pub async fn jwt_key_set(&self) -> Result<JwtKeySet, AuthFlowError> {
+            let published = self.published_keys().await?;
+            let mut keys: Vec<JwtKeyDescriptor> = published
+                .keys
+                .into_iter()
+                .map(|(kid, jwk)| JwtKeyDescriptor {
+                    active: published.signing.as_deref() == Some(kid.as_str()),
+                    kid,
+                    alg: SIGNING_ALG.into(),
+                    public_jwk: Some(jwk),
+                })
+                .collect();
+            if self.config.jwt.accept_hs256 {
+                keys.extend(self.config.jwt.keys.iter().map(|key| JwtKeyDescriptor {
+                    kid: key.id.clone(),
+                    alg: "HS256".into(),
+                    active: false,
+                    public_jwk: None,
+                }));
             }
+            Ok(JwtKeySet { keys })
         }
     }
 }
@@ -14114,7 +14409,9 @@ pub mod oidc_provider {
                     "client_secret_post".into(),
                     "none".into(),
                 ],
-                id_token_signing_alg_values_supported: vec!["HS256".into()],
+                id_token_signing_alg_values_supported: vec![
+                    crate::signing_keys::SIGNING_ALG.into(),
+                ],
                 code_challenge_methods_supported: vec!["S256".into()],
                 claims_supported: vec![
                     "sub".into(),
@@ -14782,29 +15079,61 @@ pub mod oidc_provider {
             grant: &str,
             refresh_token: Option<String>,
         ) -> Result<OidcTokenResponse, AuthFlowError> {
-            let claims = |token_use: &str| {
-                json!({
-                    "scope": state.scope.clone(),
-                    "client_id": state.client_id.clone(),
-                    "nonce": state.nonce.clone(),
-                    "grant": grant,
-                    "token_use": token_use,
+            let bundle = self
+                .current_session(CurrentSession {
+                    token: state.session_token.clone(),
                 })
+                .await?;
+            let base = json!({
+                "scope": state.scope.clone(),
+                "client_id": state.client_id.clone(),
+                "nonce": state.nonce.clone(),
+                "grant": grant,
+            });
+            let mut access = base.clone();
+            let mut id = base;
+            // What the issuer vouches for, so a relying party that verifies
+            // the token offline needs to ask nothing: the address (with
+            // the `email` scope, as userinfo gives it) on both, and, on a
+            // first-party app's access token, the orgs and roles
+            // `organization/list` answers that token (and no other: a
+            // third party's token learns nothing of anyone's orgs).
+            // r[impl auth.jwt.vouched-claims]
+            let email_scope = state.scope.split_whitespace().any(|scope| scope == "email");
+            let orgs = if self.first_party_client(&state.client_id) {
+                Some(self.org_claims(bundle.user.id).await?)
+            } else {
+                None
             };
+            for (claims, token_use) in [(&mut access, "access"), (&mut id, "id")] {
+                let Some(claims) = claims.as_object_mut() else {
+                    continue;
+                };
+                claims.insert("token_use".into(), json!(token_use));
+                if email_scope && let Some(email) = &bundle.user.email {
+                    claims.insert("email".into(), json!(email));
+                    claims.insert("email_verified".into(), json!(bundle.user.email_verified));
+                }
+                if token_use == "access"
+                    && let Some(orgs) = &orgs
+                {
+                    claims.insert("orgs".into(), json!(orgs));
+                }
+            }
             let access_token = self
-                .sign_session_jwt(
-                    state.session_token.clone(),
+                .sign_bundle_jwt(
+                    &bundle,
                     None,
                     Some(self.config.oidc.access_token_ttl_seconds),
-                    Some(claims("access")),
+                    Some(access),
                 )
                 .await?;
             let id_token = self
-                .sign_session_jwt(
-                    state.session_token.clone(),
+                .sign_bundle_jwt(
+                    &bundle,
                     Some(state.client_id.clone()),
                     Some(self.config.oidc.access_token_ttl_seconds),
-                    Some(claims("id")),
+                    Some(id),
                 )
                 .await?;
             Ok(OidcTokenResponse {
@@ -16404,9 +16733,21 @@ pub mod organizations {
             // call — see `organization_caller`. Everything that *changes*
             // an existing organization still asks for a session.
             let caller = self.organization_caller(&input.session_token).await?;
+            self.organizations_of(caller.id).await
+        }
+
+        /// The organizations `user_id` is in and their role in each: their
+        /// own memberships, then what they inherit as somebody's agent.
+        /// What `list_organizations` answers, and what a token's `orgs`
+        /// claim says.
+        pub(crate) async fn organizations_of(
+            &self,
+            user_id: uuid::Uuid,
+        ) -> Result<Vec<OrganizationBundle>, AuthFlowError> {
+            let caller_id = user_id;
             let mut bundles: Vec<OrganizationBundle> = self
                 .storage
-                .list_organizations_for_user(caller.id)
+                .list_organizations_for_user(caller_id)
                 .await?
                 .into_iter()
                 .map(|(organization, membership)| OrganizationBundle {
@@ -16422,7 +16763,7 @@ pub mod organizations {
             // Everything else comes across with the role capped, and
             // under the caller's own id — the membership is theirs to
             // act on; only its origin is the owner's.
-            for link in self.storage.list_agent_links_for_agent(caller.id).await? {
+            for link in self.storage.list_agent_links_for_agent(caller_id).await? {
                 for (organization, owned) in self
                     .storage
                     .list_organizations_for_user(link.owner_user_id)
@@ -16437,7 +16778,7 @@ pub mod organizations {
                     let membership = AuthMember {
                         id: owned.id,
                         organization_id: owned.organization_id,
-                        user_id: caller.id,
+                        user_id: caller_id,
                         role: inherited_role(&owned.role, &link.max_role).to_owned(),
                         created_at: link.created_at,
                     };
@@ -17411,6 +17752,18 @@ pub mod organizations {
             }
         }
 
+        /// Whether `client_id` is an enabled client registered
+        /// `first_party`: the one whose access tokens stand in for a
+        /// session at the calls of `r[auth.jwt.first-party-access]`, and
+        /// carry the person's orgs.
+        pub(crate) fn first_party_client(&self, client_id: &str) -> bool {
+            self.config
+                .oidc
+                .clients
+                .iter()
+                .any(|c| c.client_id == client_id && !c.disabled && c.first_party)
+        }
+
         /// The account behind a session token, and nothing else.
         pub(crate) async fn session_caller(
             &self,
@@ -17454,13 +17807,7 @@ pub mod organizations {
                 .get("client_id")
                 .and_then(serde_json::Value::as_str)
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            let first_party = self
-                .config
-                .oidc
-                .clients
-                .iter()
-                .any(|c| c.client_id == client_id && !c.disabled && c.first_party);
-            if !first_party {
+            if !self.first_party_client(client_id) {
                 return Err(AuthFlowError::InvalidCredentials);
             }
             let openid = extra

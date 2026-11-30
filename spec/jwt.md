@@ -7,16 +7,35 @@ weight = 101
 # JWT
 
 r[auth.jwt.sign]
-JWT issuing MUST sign tokens with the configured active key and include a key
-id header.
+JWT issuing MUST sign tokens `EdDSA` (Ed25519) with the key the issuer's key
+ring says signs now, and include its key id (the RFC 7638 thumbprint of its
+public JWK) in the header. Nothing is signed with a shared secret.
 
 r[auth.jwt.verify]
-JWT verification MUST validate the signature with the matching configured
-key.
+JWT verification MUST validate the signature with the key the token's `kid`
+names: a listed `EdDSA` key, or, while HS256 is accepted, a configured
+shared-secret key.
+
+r[auth.jwt.algorithms]
+JWT verification MUST verify with the one algorithm of the key the `kid`
+names (`EdDSA` for a ring key, HS256 for a shared-secret key) and refuse every
+other: `none`, a shared-secret algorithm under a ring key's `kid` (a public
+key used as an HMAC secret), an asymmetric one under a shared-secret `kid`.
+HS256 MUST be refused once `accept_hs256` is off.
 
 r[auth.jwt.claims]
 JWT claims MUST include stable issuer, audience, subject user id, session id,
-issued-at, expiry, and optional extra claims.
+issued-at, expiry, and optional extra claims, all at the top level of the
+payload. A token signed before the switch nests its extra claims under
+`extra`; it MUST still read the same.
+
+r[auth.jwt.vouched-claims]
+An OIDC access token MUST carry `email` and `email_verified` when its scope
+has `email`, and, when its client is an enabled `first_party` client, `orgs`:
+`[{id, slug, role}]`, the organizations and roles `organization/list`
+answers that token, as they are when it is minted. A third party's token MUST
+NOT carry `orgs`. `issue_jwt` MUST refuse `orgs`, `email`, `email_verified`,
+`cnf`, every registered claim and `extra`.
 
 r[auth.jwt.expiry]
 Expired JWTs MUST fail verification.
@@ -30,8 +49,13 @@ Session-backed JWT verification MUST fail when the backing session is
 revoked or expired.
 
 r[auth.jwt.rotation]
-JWT key rotation MUST sign with the active key and verify with configured
-fallback keys by key id.
+The key ring MUST rotate on its own: a key signs for a fixed time (30 days);
+its successor MUST be listed in the key set a fixed time (a day) before it
+signs; a key that stopped signing MUST stay listed, and verify, until every
+token it signed has expired (the session lifetime plus an hour), then leave
+the set. The ring is kept in the issuer's storage sealed with the server
+secret, changed with one conditional write, and an unreadable ring MUST fail
+signing rather than be replaced.
 
 r[auth.jwt.first-party-access]
 The issuer MUST accept its own OIDC access token in place of a session token
@@ -57,8 +81,17 @@ claims (`client_id`, `token_use`, `grant`) and MUST NOT mint a token that
 outlives its session.
 
 r[auth.jwt.jwks]
-JWT key-set metadata MUST expose key ids, algorithms, and active status
-without exposing symmetric signing secrets.
+The key set MUST publish every listed ring key as a public JWK (`kty` `OKP`,
+`crv` `Ed25519`, `x`, `kid`, `alg` `EdDSA`, `use` `sig`) with which one signs,
+and MUST NOT expose a private key or a shared signing secret.
+
+r[auth.jwt.device-statement]
+A device statement MUST be signed like an access token, with `typ`
+`device-statement+jwt`, audience `fts-device` (which no access token has),
+`token_use` `device`, the account (`sub`), its `orgs` as `organization/list`
+answers it, and the device's Ed25519 key as `cnf.jwk`; it MUST be issued only
+to a bearer that `organization/list` accepts (a session token or a
+first-party access token), never on a cookie alone.
 
 r[auth.jwt.plugin-descriptor]
 The JWT plugin MUST declare its Better Auth lineage, session dependency, and

@@ -21,6 +21,7 @@ pub mod expiry;
 pub mod flows;
 pub mod percent;
 pub mod plugins;
+pub mod signing_keys;
 pub mod storage;
 pub mod test_utils;
 pub mod transport;
@@ -103,6 +104,8 @@ pub use transport::{
 pub struct ArchitectAuth<S> {
     pub config: ArchitectAuthConfig,
     pub storage: S,
+    /// The signing key ring last read from `storage`.
+    pub(crate) key_cache: signing_keys::KeyRingCache,
 }
 
 impl ArchitectAuth<()> {

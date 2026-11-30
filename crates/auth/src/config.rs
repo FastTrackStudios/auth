@@ -63,8 +63,21 @@ pub enum CaptchaFlow {
 pub struct JwtConfig {
     pub issuer: String,
     pub audience: String,
+    /// The `kid` of the shared-secret (HS256) key tokens used to be signed
+    /// with. Nothing is signed with it any more (tokens are `EdDSA`,
+    /// [`crate::signing_keys`]); it names the key old tokens verify with.
     pub active_key_id: String,
+    /// The shared-secret keys tokens signed before `EdDSA` verify with,
+    /// while [`Self::accept_hs256`].
     pub keys: Vec<JwtSigningKey>,
+    /// Whether tokens signed HS256 (before the switch to `EdDSA`) still
+    /// verify. On until every such token has expired (the longest a token
+    /// lives is a session), then off, then the keys go.
+    pub accept_hs256: bool,
+    /// When `EdDSA` keys are made, sign, and leave the key set.
+    pub rotation: crate::signing_keys::RotationPolicy,
+    /// How long a device statement lasts.
+    pub device_statement_ttl_seconds: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +195,9 @@ pub struct ArchitectAuthBuilder<S> {
     jwt_audience: Option<String>,
     jwt_active_key_id: Option<String>,
     jwt_keys: Vec<JwtSigningKey>,
+    jwt_accept_hs256: bool,
+    jwt_rotation: Option<crate::signing_keys::RotationPolicy>,
+    jwt_device_statement_ttl_seconds: i64,
     oidc_issuer: Option<String>,
     oidc_code_ttl_seconds: i64,
     oidc_access_token_ttl_seconds: i64,
@@ -228,6 +244,9 @@ impl<S> ArchitectAuthBuilder<S> {
             jwt_audience: None,
             jwt_active_key_id: None,
             jwt_keys: Vec::new(),
+            jwt_accept_hs256: true,
+            jwt_rotation: None,
+            jwt_device_statement_ttl_seconds: crate::signing_keys::DEVICE_STATEMENT_TTL_SECONDS,
             oidc_issuer: None,
             oidc_code_ttl_seconds: 600,
             oidc_access_token_ttl_seconds: 3600,
@@ -272,6 +291,9 @@ impl<S> ArchitectAuthBuilder<S> {
             jwt_audience: self.jwt_audience,
             jwt_active_key_id: self.jwt_active_key_id,
             jwt_keys: self.jwt_keys,
+            jwt_accept_hs256: self.jwt_accept_hs256,
+            jwt_rotation: self.jwt_rotation,
+            jwt_device_statement_ttl_seconds: self.jwt_device_statement_ttl_seconds,
             oidc_issuer: self.oidc_issuer,
             oidc_code_ttl_seconds: self.oidc_code_ttl_seconds,
             oidc_access_token_ttl_seconds: self.oidc_access_token_ttl_seconds,
@@ -447,6 +469,37 @@ impl<S> ArchitectAuthBuilder<S> {
         self
     }
 
+    /// How long an OIDC access token (and id token) lives (default an
+    /// hour).
+    #[must_use]
+    pub const fn oidc_access_token_ttl_seconds(mut self, seconds: i64) -> Self {
+        self.oidc_access_token_ttl_seconds = seconds;
+        self
+    }
+
+    /// Whether tokens signed HS256 before the switch to `EdDSA` still
+    /// verify (default `true`).
+    #[must_use]
+    pub const fn jwt_accept_hs256(mut self, accept: bool) -> Self {
+        self.jwt_accept_hs256 = accept;
+        self
+    }
+
+    /// When `EdDSA` keys rotate (default
+    /// [`crate::signing_keys::RotationPolicy::for_session_ttl`]).
+    #[must_use]
+    pub const fn jwt_rotation(mut self, policy: crate::signing_keys::RotationPolicy) -> Self {
+        self.jwt_rotation = Some(policy);
+        self
+    }
+
+    /// How long a device statement lasts (default a day).
+    #[must_use]
+    pub const fn jwt_device_statement_ttl_seconds(mut self, seconds: i64) -> Self {
+        self.jwt_device_statement_ttl_seconds = seconds;
+        self
+    }
+
     #[must_use]
     pub fn jwt_fallback_key(mut self, id: impl Into<String>, secret: impl Into<String>) -> Self {
         self.jwt_keys.push(JwtSigningKey {
@@ -583,6 +636,13 @@ impl<S> ArchitectAuthBuilder<S> {
                     audience: jwt_audience,
                     active_key_id: jwt_active_key_id,
                     keys: jwt_keys,
+                    accept_hs256: self.jwt_accept_hs256,
+                    rotation: self.jwt_rotation.unwrap_or_else(|| {
+                        crate::signing_keys::RotationPolicy::for_session_ttl(
+                            self.session_ttl_seconds,
+                        )
+                    }),
+                    device_statement_ttl_seconds: self.jwt_device_statement_ttl_seconds,
                 },
                 oidc: OidcProviderConfig {
                     issuer: oidc_issuer,
@@ -615,6 +675,7 @@ impl<S> ArchitectAuthBuilder<S> {
                 breached_passwords: self.breached_passwords,
             },
             storage: self.storage,
+            key_cache: crate::signing_keys::KeyRingCache::default(),
         })
     }
 }

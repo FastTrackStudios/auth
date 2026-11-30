@@ -105,9 +105,16 @@ async fn advertised_jwks_uri_is_routed_and_leaks_no_key_material() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = json_body(response).await;
-    // HS256 means the "public" key is the signing secret. An empty set
-    // is correct; a populated one would be a disclosure.
-    assert_eq!(body["keys"].as_array().expect("keys array").len(), 0);
+    // Public Ed25519 keys only: the one that signs, nothing symmetric
+    // (an HS256 "public" key is the signing secret) and no private half.
+    let keys = body["keys"].as_array().expect("keys array");
+    assert_eq!(keys.len(), 1);
+    for key in keys {
+        assert_eq!(key["kty"], "OKP");
+        assert_eq!(key["crv"], "Ed25519");
+        assert_eq!(key["alg"], "EdDSA");
+        assert!(key.get("d").is_none() && key.get("k").is_none(), "{key}");
+    }
     let serialized = body.to_string();
     assert!(
         !serialized.contains("a-secret-at-least-32-bytes-long"),

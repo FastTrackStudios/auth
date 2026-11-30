@@ -185,3 +185,41 @@ async fn full_sign_up_and_session_flow_works_on_postgres() {
     let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(json["user"]["email"], email);
 }
+
+/// The signing key ring is server state in Postgres: made on first use,
+/// read back by another engine (a restart, a second instance) over the
+/// same database, so the published keys, and the tokens they verify,
+/// survive.
+#[tokio::test]
+async fn the_signing_key_ring_persists_on_postgres() {
+    let Some(url) = postgres_url() else {
+        eprintln!("AUTH_TEST_POSTGRES_URL unset — skipping");
+        return;
+    };
+    let scratch = scratch_database(&url, "auth_key_ring_check").await;
+    let config = test_config(scratch.clone());
+    let jwks = |app: axum::Router| async move {
+        let response = app
+            .oneshot(Request::get("/auth/jwt/jwks").body(Body::empty()).unwrap())
+            .await
+            .expect("jwks");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        json["keys"].clone()
+    };
+    let engine = || async {
+        let db = Database::connect(&scratch).await.expect("connect scratch");
+        Migrator::up(&db, None).await.expect("migrate");
+        let auth = server::build_engine(&config, AuthSeaOrmStorage::new(db)).expect("engine");
+        server::app_router(&config, auth).expect("router")
+    };
+
+    let first = jwks(engine().await).await;
+    assert_eq!(first.as_array().expect("keys").len(), 1);
+    assert_eq!(first[0]["kty"], "OKP");
+    let again = jwks(engine().await).await;
+    assert_eq!(first, again, "a second engine reads the same ring");
+}
