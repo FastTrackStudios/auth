@@ -404,7 +404,7 @@ where
     {
         Ok(()) => notice(
             "Password changed",
-            "You can sign in with your new password.",
+            "You were signed out everywhere. Sign in with your new password.",
             &return_to,
         ),
         // A used or expired link is the common case, not an attack, so it

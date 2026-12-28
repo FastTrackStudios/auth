@@ -1879,6 +1879,7 @@ pub mod email_password {
         // r[impl auth.password.reset-single-use]
         // r[impl auth.email.password-hash]
         // r[impl auth.password.strength-policy]
+        // r[impl auth.password.reset-invalidates]
         pub async fn complete_password_reset(
             &self,
             input: CompletePasswordReset,
@@ -1905,7 +1906,10 @@ pub mod email_password {
             let new_hash = hash_password(&input.new_password)
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
             self.storage.update_password_hash(user.id, new_hash).await?;
-            self.storage.delete_verification(verification.id).await
+            self.storage.delete_verification(verification.id).await?;
+            // As a changed password does: whoever is signed in with the old
+            // one may be the reason it was reset.
+            self.storage.deactivate_sessions_by_user_id(user.id).await
         }
 
         // r[impl auth.verify.token-random]
@@ -7247,6 +7251,32 @@ pub mod email_password {
             })
             .await
             .expect("reset password works");
+        }
+
+        // r[verify auth.password.reset-invalidates]
+        #[tokio::test]
+        async fn a_password_reset_ends_every_session_of_the_account() {
+            let auth = auth();
+            let person = user(&auth, "ada@example.com").await;
+            let other = user(&auth, "other@example.com").await;
+            let reset = auth
+                .request_password_reset(RequestPasswordReset {
+                    email: "ada@example.com".into(),
+                })
+                .await
+                .expect("request reset");
+            auth.complete_password_reset(CompletePasswordReset {
+                email: "ada@example.com".into(),
+                token: reset.token,
+                new_password: "new correct horse battery staple".into(),
+            })
+            .await
+            .expect("complete reset");
+
+            let session = |token: String| auth.current_session(CurrentSession { token });
+            let ended = session(person.token).await;
+            assert!(matches!(ended, Err(AuthFlowError::SessionExpired)));
+            session(other.token).await.expect("somebody else's stays");
         }
 
         // r[verify auth.verify.token-random]
