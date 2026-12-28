@@ -17,7 +17,11 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-/// One install of `app`, on the account `user_id`.
+/// One install of `app`, on the account `user_id`, or one that was.
+///
+/// A row is never taken away while its account is there: that a device was
+/// removed, or its login ended, is kept as `ended_at`, so nothing that is
+/// cleaned up later can bring it back.
 #[auth_macros::entity(table_name = "auth_app_devices")]
 #[derive(Eq)]
 pub struct AuthAppDevice {
@@ -26,15 +30,19 @@ pub struct AuthAppDevice {
     pub user_id: Uuid,
     /// Which app's install it is: `session`.
     pub app: String,
-    /// Its Ed25519 public key, 64 lowercase hex digits. One row a key and
-    /// app, whichever account it is on.
+    /// Its Ed25519 public key, 64 lowercase hex digits. One row an account;
+    /// on one account at a time.
     pub key: String,
     pub name: String,
     /// `ios`, `macos`, `linux`, `web`, …
     pub platform: String,
     pub relay_url: Option<String>,
-    /// The login that introduced it. One login introduces one key an app.
+    /// The session of the login that introduced it, or the one that session
+    /// was refreshed into.
     pub session_id: Uuid,
+    /// When that session runs out by itself. Gone before then, it was taken
+    /// away.
+    pub login_ends_at: DateTime<Utc>,
     /// The sign-in (OIDC grant) that introduced it, if it was one.
     pub sign_in: Option<String>,
     /// When its last proof was made (ms since the epoch): none made then or
@@ -44,10 +52,76 @@ pub struct AuthAppDevice {
     pub created_at: DateTime<Utc>,
     #[entity(exclude(create, update), on_create = Utc::now(), on_update = Utc::now())]
     pub last_seen_at: DateTime<Utc>,
+    /// Since when it is off the account, for good: only a login made later
+    /// puts its key on again.
+    pub ended_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(feature = "server")]
 pub use __auth_app_device_storage::{ActiveModel, Column, Entity, Model, Relation};
+
+impl AuthAppDevice {
+    /// Whether it was taken off the account `user_id` at `login_at` or
+    /// later: a login made then doesn't put it back.
+    #[must_use]
+    pub fn taken_off_since(&self, user_id: Uuid, login_at: DateTime<Utc>) -> bool {
+        self.user_id == user_id && self.ended_at.is_some_and(|ended| ended >= login_at)
+    }
+}
+
+pub mod login {
+    use chrono::{DateTime, Utc};
+    use uuid::Uuid;
+
+    /// That a person showed who they are: with a password, a passkey, a
+    /// provider, or a code or link sent to them.
+    ///
+    /// Kept beside the session it made, and beside every session that one is
+    /// refreshed into or traded for, always with the time it happened. A
+    /// session without one is of unknown age: old.
+    #[auth_macros::entity(table_name = "auth_logins")]
+    #[derive(Eq)]
+    pub struct AuthLogin {
+        #[entity(primary_key, auto_increment = false, on_create = Uuid::new_v4())]
+        pub session_id: Uuid,
+        /// The same in every session of one login.
+        pub login_id: Uuid,
+        pub user_id: Uuid,
+        /// The sign-in (OIDC grant) whose token the session was traded for.
+        pub sign_in: Option<String>,
+        #[entity(exclude(create, update), on_create = Utc::now())]
+        pub at: DateTime<Utc>,
+    }
+
+    #[cfg(feature = "server")]
+    pub use __auth_login_storage::{ActiveModel, Column, Entity, Model, Relation};
+}
+
+pub mod introduction {
+    use chrono::{DateTime, Utc};
+    use uuid::Uuid;
+
+    /// Which key a login has introduced to an app: the only one it may, also
+    /// after that key was removed.
+    #[auth_macros::entity(table_name = "auth_app_introductions")]
+    #[derive(Eq)]
+    pub struct AuthAppIntroduction {
+        #[entity(primary_key, auto_increment = false, on_create = Uuid::new_v4())]
+        pub id: Uuid,
+        pub app: String,
+        pub login_id: Uuid,
+        pub user_id: Uuid,
+        pub key: String,
+        #[entity(exclude(create, update), on_create = Utc::now())]
+        pub at: DateTime<Utc>,
+    }
+
+    #[cfg(feature = "server")]
+    pub use __auth_app_introduction_storage::{ActiveModel, Column, Entity, Model, Relation};
+}
+
+pub use introduction::AuthAppIntroduction;
+pub use login::AuthLogin;
 
 /// That a device's key asked for exactly this, once.
 #[derive(facet::Facet, Clone, Debug, PartialEq)]

@@ -4,11 +4,16 @@
 //! A key gets on the account once, by a person who has just logged in, and
 //! afterwards speaks for itself: every call carries a proof the key signed
 //! for that call, on this server, at a time later than its last one.
+//!
+//! What takes a device off is written on its row, in the same step as the
+//! session's or the sign-in's ending (`AuthStorage`). The checks made when
+//! one asks are there for a server of before, which knows of no devices:
+//! what they find is written as well ([`ArchitectAuth::settle_app_devices`]).
 
 use auth_proto::app_device::{ProvedCall, signed_text};
 use auth_proto::{
-    AppDevice, AppDeviceIntroduction, AppDevices, AuthAppDevice, AuthFlowError, AuthSession,
-    DeviceProof,
+    AppDevice, AppDeviceIntroduction, AppDevices, AuthAppDevice, AuthAppIntroduction,
+    AuthFlowError, AuthLogin, AuthSession, DeviceProof,
 };
 use chrono::Utc;
 use uuid::Uuid;
@@ -19,8 +24,9 @@ use crate::{ArchitectAuth, AuthStorage};
 /// How far a proof's time may be from the server's: a request's way here,
 /// and a clock that is a little off.
 pub const PROOF_WINDOW_MS: i64 = 2 * 60 * 1000;
-/// How old the login may be that introduces a key: a token that was taken
-/// from somewhere puts nothing on the account later.
+/// How long after a person logged in that login may introduce a key: a token
+/// that was taken from somewhere puts nothing on the account later, whatever
+/// it is refreshed into or traded for.
 pub const LOGIN_WINDOW_SECONDS: i64 = 10 * 60;
 const APP_MAX: usize = 32;
 const PUBLIC_KEY_BYTES: usize = 32;
@@ -29,8 +35,8 @@ fn invalid(what: &str) -> AuthFlowError {
     AuthFlowError::InvalidInput(what.to_owned())
 }
 
-/// The login behind a token, and which sign-in of it the token is of.
-struct Login {
+/// What a token is of: a session, and which sign-in of it, if one.
+struct Behind {
     session: AuthSession,
     sign_in: Option<String>,
 }
@@ -54,45 +60,60 @@ where
         device: AppDeviceIntroduction,
         proof: DeviceProof,
     ) -> Result<AppDevices, AuthFlowError> {
-        let login = self.login_behind(token).await?;
+        let Behind { session, sign_in } = self.behind(token).await?;
         self.check_proof(ProvedCall::Introduce, &proof, &device.signed_with())?;
-        let age = Utc::now().signed_duration_since(login.session.created_at);
-        if age.num_seconds() > LOGIN_WINDOW_SECONDS {
-            return Err(AuthFlowError::VerificationRequired);
-        }
+        let login = self.fresh_login(&session).await?;
         let name = clean_name(&device.name)?;
         let platform = clean_platform(&device.platform)?;
         let relay_url = clean_relay(device.relay_url)?;
-        let held = self.storage.find_app_device(&proof.app, &proof.key).await?;
-        if held.as_ref().is_some_and(|held| held.proved_at >= proof.at) {
+        let DeviceProof { app, key, at, .. } = proof;
+        let user_id = session.user_id;
+        let rows = self.storage.list_app_devices_by_key(&app, &key).await?;
+        if rows.iter().any(|row| row.proved_at >= at) {
             return Err(used());
         }
-        let user_id = login.session.user_id;
+        let removed = rows
+            .iter()
+            .any(|row| row.taken_off_since(user_id, login.at));
         let now = Utc::now();
-        let since = held
-            .filter(|held| held.user_id == user_id)
-            .map_or(now, |held| held.created_at);
-        let put = self
-            .storage
-            .put_app_device(AuthAppDevice {
-                id: Uuid::new_v4(),
-                user_id,
-                app: proof.app.clone(),
-                key: proof.key,
-                name,
-                platform,
-                relay_url,
-                session_id: login.session.id,
-                sign_in: login.sign_in,
-                proved_at: proof.at,
-                created_at: since,
-                last_seen_at: now,
-            })
-            .await?;
-        if !put {
+        let introduction = AuthAppIntroduction {
+            id: Uuid::new_v4(),
+            app: app.clone(),
+            login_id: login.login_id,
+            user_id,
+            key: key.clone(),
+            at: now,
+        };
+        if removed || !self.storage.claim_app_introduction(introduction).await? {
             return Err(AuthFlowError::VerificationRequired);
         }
-        self.app_devices_of(user_id, &proof.app).await
+        let since = rows
+            .iter()
+            .find(|row| row.user_id == user_id && row.ended_at.is_none())
+            .map_or(now, |row| row.created_at);
+        let device = AuthAppDevice {
+            id: Uuid::new_v4(),
+            user_id,
+            app,
+            key,
+            name,
+            platform,
+            relay_url,
+            session_id: session.id,
+            login_ends_at: session.expires_at,
+            sign_in: sign_in.or(login.sign_in),
+            proved_at: at,
+            created_at: since,
+            last_seen_at: now,
+            ended_at: None,
+        };
+        let put = self.storage.put_app_device(device.clone(), login.at);
+        // The sign-in revoked just now: its devices were ended before this
+        // one was there.
+        if !put.await? || !self.stands(&device).await? {
+            return Err(AuthFlowError::VerificationRequired);
+        }
+        self.app_devices_of(user_id, &device.app).await
     }
 
     /// The devices of the app on the account of the device that asks.
@@ -121,7 +142,7 @@ where
     ) -> Result<AppDevices, AuthFlowError> {
         let device = self.proved(ProvedCall::Remove, &proof, &[key]).await?;
         self.storage
-            .delete_app_device(device.user_id, &device.app, key)
+            .end_app_device(device.user_id, &device.app, key)
             .await?;
         self.app_devices_of(device.user_id, &device.app).await
     }
@@ -137,11 +158,12 @@ where
         self.check_proof(call, proof, with)?;
         let device = self
             .storage
-            .find_app_device(&proof.app, &proof.key)
+            .list_app_devices_by_key(&proof.app, &proof.key)
             .await?
+            .into_iter()
+            .find(|row| row.ended_at.is_none())
             .ok_or(AuthFlowError::PermissionDenied)?;
-        let ended = self.ended_logins(device.user_id).await?;
-        if !self.stands(&device, &ended).await? {
+        if !self.stands(&device).await? {
             return Err(AuthFlowError::PermissionDenied);
         }
         let first_use = self
@@ -188,9 +210,22 @@ where
             .map_err(|_| AuthFlowError::InvalidCredentials)
     }
 
-    /// The login behind a session token, or behind a first-party app's
-    /// access token (as [`Self::organization_caller`] takes them).
-    async fn login_behind(&self, token: &str) -> Result<Login, AuthFlowError> {
+    /// The login a session is of: a person's own, minutes old. The time is
+    /// that of the login itself, not of the session or a token.
+    async fn fresh_login(&self, session: &AuthSession) -> Result<AuthLogin, AuthFlowError> {
+        let login = self.storage.find_login(session.id).await?;
+        login
+            .filter(|_| session.impersonated_by.is_none())
+            .filter(|login| {
+                let age = Utc::now().signed_duration_since(login.at);
+                (0..=LOGIN_WINDOW_SECONDS).contains(&age.num_seconds())
+            })
+            .ok_or(AuthFlowError::VerificationRequired)
+    }
+
+    /// What is behind a session token, or behind a first-party app's access
+    /// token (as [`Self::organization_caller`] takes them).
+    async fn behind(&self, token: &str) -> Result<Behind, AuthFlowError> {
         let refused = match self
             .current_session(crate::CurrentSession {
                 token: token.to_owned(),
@@ -198,7 +233,7 @@ where
             .await
         {
             Ok(bundle) => {
-                return Ok(Login {
+                return Ok(Behind {
                     session: bundle.session,
                     sign_in: None,
                 });
@@ -234,39 +269,54 @@ where
             .and_then(|extra| extra.get("grant"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        Ok(Login { session, sign_in })
+        Ok(Behind { session, sign_in })
     }
 
-    /// The account's logins its person ended (signed out, ended from the
-    /// account page, a changed password). One that ran out isn't.
-    async fn ended_logins(&self, user_id: Uuid) -> Result<Vec<Uuid>, AuthFlowError> {
-        Ok(self
-            .storage
-            .list_sessions_by_user_id(user_id)
-            .await?
-            .into_iter()
-            .filter(|session| !session.active)
-            .map(|session| session.id)
-            .collect())
-    }
-
-    /// Whether what introduced `device` still stands.
+    /// Whether what introduced `device` still stands. If not, the device is
+    /// off for good.
     // r[impl auth.app-devices.ended]
-    async fn stands(&self, device: &AuthAppDevice, ended: &[Uuid]) -> Result<bool, AuthFlowError> {
-        if ended.contains(&device.session_id) {
+    async fn stands(&self, device: &AuthAppDevice) -> Result<bool, AuthFlowError> {
+        let sign_in = match &device.sign_in {
+            Some(sign_in) => self.oidc_grant_live(sign_in).await?,
+            None => true,
+        };
+        let stands = sign_in && self.session_stands(device).await?;
+        if !stands {
+            self.storage
+                .end_app_device(device.user_id, &device.app, &device.key)
+                .await?;
+        }
+        Ok(stands)
+    }
+
+    /// Whether the session that introduced `device` was not ended. One that
+    /// ran out may be gone; one that is gone before that was taken away.
+    async fn session_stands(&self, device: &AuthAppDevice) -> Result<bool, AuthFlowError> {
+        if self
+            .storage
+            .find_user_by_id(device.user_id)
+            .await?
+            .is_none()
+        {
             return Ok(false);
         }
-        match &device.sign_in {
-            Some(sign_in) => self.oidc_grant_live(sign_in).await,
-            None => Ok(true),
-        }
+        let sessions = self
+            .storage
+            .list_sessions_by_user_id(device.user_id)
+            .await?;
+        Ok(sessions
+            .iter()
+            .find(|session| session.id == device.session_id)
+            .map_or_else(
+                || device.login_ends_at <= Utc::now(),
+                |session| session.active,
+            ))
     }
 
     async fn app_devices_of(&self, user_id: Uuid, app: &str) -> Result<AppDevices, AuthFlowError> {
-        let ended = self.ended_logins(user_id).await?;
         let mut devices = Vec::new();
         for device in self.storage.list_app_devices_for_user(user_id, app).await? {
-            if self.stands(&device, &ended).await? {
+            if self.stands(&device).await? {
                 devices.push(AppDevice::from(device));
             }
         }
@@ -274,6 +324,20 @@ where
             account: user_id,
             devices,
         })
+    }
+
+    // r[impl auth.app-devices.settle]
+    /// Write down what a server that knows nothing of these devices ended
+    /// while it ran on this database: before its traces are cleaned up.
+    ///
+    /// # Errors
+    ///
+    /// The storage's.
+    pub async fn settle_app_devices(&self) -> Result<(), AuthFlowError> {
+        for device in self.storage.list_app_devices().await? {
+            self.stands(&device).await?;
+        }
+        Ok(())
     }
 }
 

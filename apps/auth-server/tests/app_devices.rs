@@ -4,8 +4,8 @@
 //! when the login that introduced them is ended. The JSON is written out
 //! here: installed apps send exactly this.
 //!
-//! On in-memory `SQLite`, and the first on Postgres too with
-//! `AUTH_TEST_POSTGRES_URL` (see `postgres.rs`).
+//! On in-memory `SQLite`, or with `AUTH_TEST_POSTGRES_URL` on Postgres (see
+//! `postgres.rs`), where the same moment is the same moment.
 
 // An integration-test crate: an `unwrap()` here IS the assertion (see
 // `http_surface.rs`).
@@ -17,24 +17,33 @@
     clippy::panic
 )]
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
-use architect_auth::OidcClientConfig;
-use architect_auth::db::{self, AuthSeaOrmStorage};
+use architect_auth::db::{AuthSeaOrmStorage, Migrator};
+use architect_auth::{
+    ApproveDeviceCode, BanUser, BeginTwoFactorEnrollment, CreateDeviceAuthorization,
+    CurrentSession, ImpersonateUser, OidcClientConfig, PollDeviceToken, RemoveUser,
+    SignInAnonymous, UnbanUser, VerifyTwoFactor,
+};
 use auth_client::oidc::{self, Pkce};
 use auth_server::{ServerConfig, server};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
+use sea_orm_migration::MigratorTrait as _;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const ISSUER: &str = "https://auth.example.test";
 const REDIRECT: &str = "http://127.0.0.1/auth/callback";
 
+type Engine = architect_auth::ArchitectAuth<AuthSeaOrmStorage>;
+
 struct Server {
     app: axum::Router,
+    auth: Engine,
     db: DatabaseConnection,
 }
 
@@ -55,24 +64,49 @@ fn client(id: &str, first_party: bool) -> OidcClientConfig {
 }
 
 async fn server_on(db: DatabaseConnection) -> Server {
-    db::migrate(&db).await.expect("migrate");
+    Migrator::up(&db, None).await.expect("migrate");
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".into(),
         base_url: ISSUER.into(),
         session_ttl_seconds: 3600,
-        oidc_clients: vec![client("apps", true), client("elsewhere", false)],
+        oidc_clients: vec![
+            client("apps", true),
+            client("elsewhere", false),
+            OidcClientConfig {
+                issue_sessions: true,
+                ..client("suite", true)
+            },
+        ],
         ..ServerConfig::local()
     };
     let auth = server::build_engine(&config, AuthSeaOrmStorage::new(db.clone())).expect("engine");
-    let app = server::app_router(&config, auth).expect("router builds");
-    Server { app, db }
+    let app = server::app_router(&config, auth.clone()).expect("router builds");
+    Server { app, auth, db }
 }
 
+/// A server on a database of its own: Postgres where the tests are given
+/// one, else `SQLite` in memory.
 async fn server() -> Server {
-    // One connection: an in-memory database lives in one.
-    let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
-    options.max_connections(1);
-    server_on(Database::connect(options).await.expect("sqlite")).await
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let Ok(url) = std::env::var("AUTH_TEST_POSTGRES_URL") else {
+        let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        return server_on(Database::connect(options).await.expect("sqlite")).await;
+    };
+    let name = format!("app_devices_{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let db = Database::connect(&url).await.expect("postgres");
+    let backend = db.get_database_backend();
+    for sql in [
+        format!("drop database if exists {name}"),
+        format!("create database {name}"),
+    ] {
+        db.execute(Statement::from_string(backend, sql))
+            .await
+            .expect("a scratch database");
+    }
+    let (prefix, _) = url.rsplit_once('/').unwrap();
+    let db = Database::connect(format!("{prefix}/{name}")).await;
+    server_on(db.expect("the scratch database")).await
 }
 
 /// A login: its session token, and its OIDC access token.
@@ -186,6 +220,65 @@ impl Server {
     }
 }
 
+impl Server {
+    /// The logins so far were made `minutes` ago.
+    async fn age_logins(&self, minutes: i64) {
+        let then = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        self.sql(&format!("update auth_sessions set created_at = '{then}'"))
+            .await;
+        self.sql(&format!("update auth_logins set at = '{then}'"))
+            .await;
+    }
+
+    /// A session of its own, for a fresh token of `session`'s, as an app
+    /// with sessions of its own trades for one.
+    async fn trade(&self, session: &str) -> String {
+        let token = self.access_token(session, "suite").await;
+        let body = format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=suite\
+             &subject_token={token}\
+             &subject_token_type=urn:ietf:params:oauth:token-type:access_token\
+             &requested_token_type={}",
+            architect_auth::SESSION_TOKEN_TYPE
+        );
+        let request = Request::post(oidc::TOKEN_PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, answer, _) = self.send(request).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["access_token"].as_str().unwrap().to_owned()
+    }
+
+    async fn refresh(&self, session: &str) -> String {
+        let body = json!({"token": session});
+        let (status, answer) = self.post("/auth/refresh", None, body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["token"].as_str().unwrap().to_owned()
+    }
+
+    async fn sign_out(&self, session: &str) {
+        let body = json!({"token": session});
+        let (status, answer) = self.post("/auth/sign-out", None, body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    async fn revoke(&self, token: &str) {
+        let request = Request::post("/oauth2/revoke")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("token={token}&client_id=apps")))
+            .unwrap();
+        assert_eq!(self.send(request).await.0, StatusCode::OK);
+    }
+
+    /// That `token` puts no device on the account.
+    async fn introduces_nothing(&self, token: &str, seed: u8, whose: &str) {
+        let (status, answer) = self.introduce(token, &Device::new("Theirs", seed)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{whose}: {answer}");
+        assert_eq!(answer["code"], "verification_required", "{whose}: {answer}");
+    }
+}
+
 struct Device {
     name: &'static str,
     key: Ed25519KeyPair,
@@ -240,7 +333,9 @@ fn names(answer: &Value) -> Vec<&str> {
         .collect()
 }
 
-async fn two_devices_meet_and_one_is_removed(server: &Server) {
+#[tokio::test]
+async fn an_accounts_devices_see_each_other_until_one_is_removed() {
+    let server = server().await;
     let (desk, laptop) = (Device::new("Desk", 1), Device::new("Laptop", 2));
     let (stranger, nobody) = (Device::new("Stranger", 3), Device::new("Nobody", 4));
     let first = server.login("me@example.test", true).await;
@@ -283,34 +378,6 @@ async fn two_devices_meet_and_one_is_removed(server: &Server) {
 }
 
 #[tokio::test]
-async fn an_accounts_devices_see_each_other_until_one_is_removed() {
-    two_devices_meet_and_one_is_removed(&server().await).await;
-}
-
-#[tokio::test]
-async fn and_on_postgres() {
-    let Ok(url) = std::env::var("AUTH_TEST_POSTGRES_URL") else {
-        eprintln!("skipped: AUTH_TEST_POSTGRES_URL is unset");
-        return;
-    };
-    let db = Database::connect(&url).await.expect("postgres");
-    let backend = db.get_database_backend();
-    for sql in [
-        "drop database if exists app_devices",
-        "create database app_devices",
-    ] {
-        db.execute(Statement::from_string(backend, sql))
-            .await
-            .expect("a scratch database");
-    }
-    let (prefix, _) = url.rsplit_once('/').unwrap();
-    let db = Database::connect(format!("{prefix}/app_devices"))
-        .await
-        .expect("the scratch database");
-    two_devices_meet_and_one_is_removed(&server_on(db).await).await;
-}
-
-#[tokio::test]
 async fn only_a_fresh_login_introduces_a_key_and_only_one() {
     let server = server().await;
     let (desk, second) = (Device::new("Desk", 1), Device::new("Second", 2));
@@ -335,12 +402,7 @@ async fn only_a_fresh_login_introduces_a_key_and_only_one() {
     // A login of eleven minutes ago introduces nothing, whatever token of it
     // is made now.
     let login = server.login("me@example.test", false).await;
-    let long_ago = (chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339();
-    server
-        .sql(&format!(
-            "update auth_sessions set created_at = '{long_ago}'"
-        ))
-        .await;
+    server.age_logins(11).await;
     let fresh_token = server.access_token(&login.session, "apps").await;
     for token in [&login.access, &login.session, &fresh_token] {
         let (_, answer) = server.introduce(token, &second).await;
@@ -518,4 +580,400 @@ async fn prompt_login_shows_the_form_to_one_who_is_signed_in_and_nothing_else_ch
         let (_, _, location) = server.send(get(&back)).await;
         assert!(location.contains("code="), "{location}");
     }
+}
+
+/// What a revoked sign-in and an ended session leave behind is cleaned up in
+/// time. That they ended is not.
+#[tokio::test]
+async fn a_device_whose_login_ended_stays_off_when_all_trace_of_the_login_is_gone() {
+    let server = server().await;
+    let (out, revoked, stays) = (
+        Device::new("Signed out", 1),
+        Device::new("Revoked", 2),
+        Device::new("Stays", 3),
+    );
+    let first = server.login("me@example.test", true).await;
+    let second = server.login("me@example.test", false).await;
+    let third = server.login("me@example.test", false).await;
+    for (login, device) in [(&first, &out), (&second, &revoked), (&third, &stays)] {
+        let (status, answer) = server.introduce(&login.access, device).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    server.sign_out(&first.session).await;
+    server.revoke(&second.access).await;
+
+    // Nobody asked between the ending and the cleaning up.
+    server.sql("delete from auth_verifications").await;
+    server
+        .sql("delete from auth_sessions where not active")
+        .await;
+    for device in [&out, &revoked] {
+        assert_eq!(
+            server.list(device).await.0,
+            StatusCode::FORBIDDEN,
+            "{}",
+            device.name
+        );
+    }
+    assert_eq!(names(&server.list(&stays).await.1), ["Stays"]);
+}
+
+/// A login's record that is gone before the login has run out was taken
+/// away: nobody can say it still stands.
+#[tokio::test]
+async fn a_device_whose_logins_record_is_missing_is_off_unless_it_ran_out() {
+    let server = server().await;
+    let (gone, ran_out) = (Device::new("Gone", 1), Device::new("Ran out", 2));
+    for (n, device) in [&gone, &ran_out].into_iter().enumerate() {
+        let login = server.login("me@example.test", n == 0).await;
+        server.introduce(&login.access, device).await;
+    }
+    let past = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    server
+        .sql(&format!(
+            "update auth_app_devices set login_ends_at = '{past}' where name = 'Ran out'"
+        ))
+        .await;
+    server.sql("delete from auth_sessions").await;
+    assert_eq!(server.list(&gone).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(names(&server.list(&ran_out).await.1), ["Ran out"]);
+}
+
+/// A token of an old login makes new sessions and new tokens, and none of
+/// them is a login.
+#[tokio::test]
+async fn an_old_login_is_not_made_new_by_what_a_token_of_it_buys() {
+    let server = server().await;
+    let login = server.login("me@example.test", true).await;
+    server.age_logins(11).await;
+
+    let traded = server.trade(&login.session).await;
+    server
+        .introduces_nothing(&traded, 1, "a session traded for a token")
+        .await;
+    let of_traded = server.access_token(&traded, "apps").await;
+    server
+        .introduces_nothing(&of_traded, 1, "a token of that session")
+        .await;
+
+    let refreshed = server.refresh(&login.session).await;
+    server
+        .introduces_nothing(&refreshed, 1, "a refreshed session")
+        .await;
+    let again = server.refresh(&refreshed).await;
+    let of_refreshed = server.access_token(&again, "apps").await;
+    server
+        .introduces_nothing(&of_refreshed, 1, "a token of a refreshed session")
+        .await;
+}
+
+#[tokio::test]
+async fn one_login_introduces_one_key_however_many_sessions_it_becomes() {
+    let server = server().await;
+    let desk = Device::new("Desk", 1);
+    let login = server.login("me@example.test", true).await;
+    server.introduce(&login.access, &desk).await;
+    let traded = server.trade(&login.session).await;
+    let refreshed = server.refresh(&login.session).await;
+    for (token, whose) in [(&traded, "traded"), (&refreshed, "refreshed")] {
+        server.introduces_nothing(token, 2, whose).await;
+    }
+    // The key it did introduce, it may again.
+    assert_eq!(server.introduce(&refreshed, &desk).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_session_that_is_refreshed_keeps_its_device_until_the_new_one_ends() {
+    let server = server().await;
+    let desk = Device::new("Desk", 1);
+    let login = server.login("me@example.test", true).await;
+    server.introduce(&login.access, &desk).await;
+
+    let refreshed = server.refresh(&login.session).await;
+    let refreshed = server.refresh(&refreshed).await;
+    assert_eq!(names(&server.list(&desk).await.1), ["Desk"]);
+    // The app's own copy of the login, signed out, ends nothing else.
+    let traded = server.trade(&refreshed).await;
+    server.sign_out(&traded).await;
+    assert_eq!(names(&server.list(&desk).await.1), ["Desk"]);
+
+    server.sign_out(&refreshed).await;
+    assert_eq!(server.list(&desk).await.0, StatusCode::FORBIDDEN);
+}
+
+/// Sessions somebody has without having shown who they are.
+#[tokio::test]
+async fn a_session_that_is_no_login_introduces_nothing() {
+    let server = server().await;
+    let person = server.login("me@example.test", true).await;
+    let admin = server.login("admin@example.test", true).await;
+    server
+        .sql("update auth_users set role = 'admin' where email = 'admin@example.test'")
+        .await;
+    let users = server.auth.current_session(CurrentSession {
+        token: person.session.clone(),
+    });
+    let user_id = users.await.unwrap().user.id;
+
+    let posing = server.auth.impersonate_user(ImpersonateUser {
+        session_token: admin.session,
+        user_id,
+        ip_address: None,
+        user_agent: None,
+    });
+    server
+        .introduces_nothing(&posing.await.unwrap().token, 1, "an admin as somebody")
+        .await;
+
+    let anonymous = server.auth.sign_in_anonymous(SignInAnonymous {
+        metadata_json: None,
+        ip_address: None,
+        user_agent: None,
+    });
+    server
+        .introduces_nothing(&anonymous.await.unwrap().token, 1, "nobody in particular")
+        .await;
+
+    // Approved with a session, which may be a taken one.
+    let code = server
+        .auth
+        .create_device_authorization(CreateDeviceAuthorization {
+            client_id: "apps".into(),
+            scope: None,
+            expires_in_seconds: None,
+            interval_seconds: Some(0),
+        })
+        .await
+        .unwrap();
+    server
+        .auth
+        .approve_device_code(ApproveDeviceCode {
+            session_token: person.session.clone(),
+            user_code: code.user_code,
+        })
+        .await
+        .unwrap();
+    let by_code = server.auth.poll_device_token(PollDeviceToken {
+        device_code: code.device_code,
+        ip_address: None,
+        user_agent: None,
+    });
+    server
+        .introduces_nothing(&by_code.await.unwrap().token, 1, "a device code's")
+        .await;
+}
+
+#[tokio::test]
+async fn a_login_that_owes_its_second_factor_introduces_nothing_until_it_is_paid() {
+    let server = server().await;
+    let first = server.login("me@example.test", true).await;
+    let enrolled = server
+        .auth
+        .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
+            session_token: first.session.clone(),
+            account_label: "me".into(),
+            issuer: "test".into(),
+        })
+        .await
+        .unwrap();
+    server
+        .sql("update auth_users set two_factor_enabled = true")
+        .await;
+    let input =
+        json!({"input": {"email": "me@example.test", "password": "correct horse battery staple"}});
+    let (_, answer) = server.post("/auth/sign-in/email", None, input).await;
+    let pending = answer["token"].as_str().unwrap().to_owned();
+    let desk = Device::new("Desk", 1);
+    let (status, answer) = server.introduce(&pending, &desk).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+
+    server
+        .auth
+        .verify_two_factor(VerifyTwoFactor {
+            session_token: pending.clone(),
+            code: enrolled.backup_codes[0].clone(),
+        })
+        .await
+        .unwrap();
+    let (status, answer) = server.introduce(&pending, &desk).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+#[tokio::test]
+async fn a_removed_device_comes_back_only_by_a_login_made_after_its_removal() {
+    let server = server().await;
+    let (desk, laptop) = (Device::new("Desk", 1), Device::new("Laptop", 2));
+    let first = server.login("me@example.test", true).await;
+    let second = server.login("me@example.test", false).await;
+    // Made before the removal, and not used yet.
+    let waiting = server.login("me@example.test", false).await;
+    server.introduce(&first.access, &desk).await;
+    server.introduce(&second.access, &laptop).await;
+    server.remove(&desk, &laptop).await;
+
+    for (login, whose) in [(&second, "the login it came by"), (&waiting, "one before")] {
+        let (status, answer) = server.introduce(&login.access, &laptop).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{whose}: {answer}");
+        assert_eq!(answer["code"], "verification_required", "{whose}");
+    }
+    server
+        .introduces_nothing(&second.access, 3, "another key by its login")
+        .await;
+    // Not by way of somebody else's account either.
+    let other = server.login("other@example.test", true).await;
+    assert_eq!(
+        server.introduce(&other.access, &laptop).await.0,
+        StatusCode::OK
+    );
+    let (status, answer) = server.introduce(&waiting.access, &laptop).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+
+    let after = server.login("me@example.test", false).await;
+    let (status, answer) = server.introduce(&after.access, &laptop).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(names(&server.list(&desk).await.1), ["Desk", "Laptop"]);
+}
+
+#[tokio::test]
+async fn the_devices_of_a_person_who_is_gone_or_shut_out_are_off_for_good() {
+    let server = server().await;
+    let devices = [Device::new("Banned", 1), Device::new("Deleted", 2)];
+    let admin = server.login("admin@example.test", true).await;
+    server
+        .sql("update auth_users set role = 'admin' where email = 'admin@example.test'")
+        .await;
+    let mut ids = Vec::new();
+    for device in &devices {
+        let login = server
+            .login(&format!("{}@example.test", device.name), true)
+            .await;
+        server.introduce(&login.access, device).await;
+        let session = CurrentSession {
+            token: login.session,
+        };
+        ids.push(server.auth.current_session(session).await.unwrap().user.id);
+    }
+    let ban = BanUser {
+        session_token: admin.session.clone(),
+        user_id: ids[0],
+        reason: None,
+        expires_at: None,
+    };
+    server.auth.ban_user(ban).await.unwrap();
+    let unban = UnbanUser {
+        session_token: admin.session.clone(),
+        user_id: ids[0],
+    };
+    server.auth.unban_user(unban).await.unwrap();
+    let delete = RemoveUser {
+        session_token: admin.session,
+        user_id: ids[1],
+    };
+    server.auth.remove_user(delete).await.unwrap();
+    for device in &devices {
+        assert_eq!(
+            server.list(device).await.0,
+            StatusCode::FORBIDDEN,
+            "{}",
+            device.name
+        );
+    }
+}
+
+/// A server of before ends logins and knows of no devices. Its traces are
+/// read when the newer one starts again, before they are cleaned up.
+#[tokio::test]
+async fn what_an_older_server_ended_is_settled_when_the_newer_one_starts() {
+    let server = server().await;
+    let [out, revoked, stays] =
+        [("Out", 1), ("Revoked", 2), ("Stays", 3)].map(|(name, seed)| Device::new(name, seed));
+    let mut sessions = Vec::new();
+    for (n, device) in [&out, &revoked, &stays].into_iter().enumerate() {
+        let login = server.login("me@example.test", n == 0).await;
+        server.introduce(&login.access, device).await;
+        if n == 1 {
+            server.revoke(&login.access).await;
+        }
+        sessions.push(login.session);
+    }
+    // As the older one leaves them: the sign-in's mark and the session's
+    // state, and nothing on the devices.
+    let bundle = server.auth.current_session(CurrentSession {
+        token: sessions[0].clone(),
+    });
+    let id = bundle.await.unwrap().session.id;
+    server
+        .sql("update auth_app_devices set ended_at = null")
+        .await;
+    server
+        .sql(&match server.db.get_database_backend() {
+            DbBackend::Sqlite => {
+                format!(
+                    "update auth_sessions set active = false where id = x'{}'",
+                    id.simple()
+                )
+            }
+            _ => format!("update auth_sessions set active = false where id = '{id}'"),
+        })
+        .await;
+
+    server.auth.settle_app_devices().await.unwrap();
+    server.sql("delete from auth_verifications").await;
+    server
+        .sql("delete from auth_sessions where not active")
+        .await;
+    for device in [&out, &revoked] {
+        let (status, answer) = server.list(device).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    }
+    assert_eq!(server.list(&stays).await.0, StatusCode::OK);
+}
+
+/// Whichever of the two is first, the device is off afterwards. The ending
+/// starts a little later each round, so that it falls between any two steps
+/// of the introduction.
+#[tokio::test]
+async fn a_device_introduced_as_its_login_ends_is_off() {
+    let server = server().await;
+    let mut left_on = Vec::new();
+    for round in 0..20_u8 {
+        let login = server.login("me@example.test", round == 0).await;
+        let device = Device::new("Desk", round);
+        let ending = async {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(300) * u32::from(round / 2) {
+                tokio::task::yield_now().await;
+            }
+            if round % 2 == 0 {
+                server.sign_out(&login.session).await;
+            } else {
+                server.revoke(&login.access).await;
+            }
+        };
+        tokio::join!(server.introduce(&login.access, &device), ending);
+        let cleaned = match round % 2 {
+            0 => "delete from auth_sessions where not active",
+            _ => "delete from auth_verifications",
+        };
+        server.sql(cleaned).await;
+        if server.list(&device).await.0 != StatusCode::FORBIDDEN {
+            left_on.push(round);
+        }
+    }
+    assert!(left_on.is_empty(), "still on in rounds {left_on:?}");
+}
+
+#[tokio::test]
+async fn two_keys_of_one_login_at_the_same_moment_are_one_device() {
+    let server = server().await;
+    let login = server.login("me@example.test", true).await;
+    let devices: Vec<_> = (0..6).map(|seed| Device::new("Desk", seed)).collect();
+    let introduced = devices
+        .iter()
+        .map(|device| server.introduce(&login.access, device));
+    let answers = futures::future::join_all(introduced).await;
+    let on = answers
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::OK);
+    assert_eq!(on.count(), 1, "{answers:?}");
 }

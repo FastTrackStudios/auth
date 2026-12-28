@@ -69,9 +69,9 @@ by a fresh login, and signs every later call with its own key, so no token
 is kept for it. An app asks for the login with `prompt=login` at
 `/oauth2/authorize`, which shows the form to someone already signed in.
 
-The list's table is recorded in a migration table of its own
+Its tables are recorded in a migration table of their own
 (`auth_additions_migrations`), so the server of before still starts on a
-database that has it. `auth_db::migrate` runs both.
+database that has them. `Migrator::up` runs both.
 
 ## History
 

@@ -1220,12 +1220,10 @@ pub mod username {
                 return Err(AuthFlowError::InvalidCredentials);
             }
             let bundle = self
-                .issue_session_with_state(
+                .issue_login(
                     user.clone(),
                     input.ip_address,
                     input.user_agent,
-                    None,
-                    None,
                     !user.two_factor_enabled,
                 )
                 .await?;
@@ -1592,6 +1590,7 @@ pub mod email_password {
                     },
                 )
                 .await?;
+            self.record_login(&session).await?;
 
             record_last_login_method(
                 self,
@@ -1680,12 +1679,10 @@ pub mod email_password {
                 .await?;
 
             let bundle = self
-                .issue_session_with_state(
+                .issue_login(
                     user.clone(),
                     input.ip_address,
                     input.user_agent,
-                    None,
-                    None,
                     !user.two_factor_enabled,
                 )
                 .await?;
@@ -1751,7 +1748,7 @@ pub mod email_password {
                 )
                 .await?;
             self.storage
-                .deactivate_session_by_id(bundle.session.id)
+                .renew_session(bundle.session.id, refreshed.session.id)
                 .await?;
             Ok(refreshed)
         }
@@ -2140,6 +2137,57 @@ pub mod email_password {
             .await
         }
 
+        /// The session of a person who has just shown who they are, with a
+        /// password, a passkey, a provider, or a code or link sent to them.
+        /// Not `active` while a second factor is owed.
+        ///
+        /// The only sessions [`Self::issue_session`] isn't for: it makes one
+        /// from another, or for somebody who showed nothing (an admin as
+        /// somebody else, a guest, a device's code).
+        // r[impl auth.app-devices.login]
+        pub(crate) async fn issue_login(
+            &self,
+            user: auth_proto::AuthUser,
+            ip_address: Option<String>,
+            user_agent: Option<String>,
+            active: bool,
+        ) -> Result<AuthSessionBundle, AuthFlowError> {
+            let bundle = self
+                .issue_session_with_state(user, ip_address, user_agent, None, None, active)
+                .await?;
+            self.record_login(&bundle.session).await?;
+            Ok(bundle)
+        }
+
+        /// A login only if no second factor is owed, since it asks for none.
+        pub(crate) async fn issue_one_tap_session(
+            &self,
+            user: auth_proto::AuthUser,
+            ip_address: Option<String>,
+            user_agent: Option<String>,
+        ) -> Result<AuthSessionBundle, AuthFlowError> {
+            if user.two_factor_enabled {
+                return self
+                    .issue_session(user, ip_address, user_agent, None, None)
+                    .await;
+            }
+            self.issue_login(user, ip_address, user_agent, true).await
+        }
+
+        async fn record_login(
+            &self,
+            session: &auth_proto::AuthSession,
+        ) -> Result<(), AuthFlowError> {
+            let login = auth_proto::AuthLogin {
+                session_id: session.id,
+                login_id: uuid::Uuid::new_v4(),
+                user_id: session.user_id,
+                sign_in: None,
+                at: Utc::now(),
+            };
+            self.storage.record_login(login).await
+        }
+
         pub(crate) async fn issue_session_with_state(
             &self,
             user: auth_proto::AuthUser,
@@ -2464,12 +2512,43 @@ pub mod email_password {
             VerifySiweMessage, VerifyTwoFactor,
         };
 
+        impl State {
+            fn end_app_devices(&mut self, which: impl Fn(&auth_proto::AuthAppDevice) -> bool) {
+                let on = self.app_devices.iter_mut();
+                for row in on.filter(|row| row.ended_at.is_none() && which(row)) {
+                    row.ended_at = Some(Utc::now());
+                    row.name.clear();
+                    row.relay_url = None;
+                }
+            }
+
+            fn end_sessions(&mut self, which: impl Fn(&AuthSession) -> bool) {
+                let sessions = self.sessions_by_token_hash.values_mut();
+                let mut ended = Vec::new();
+                for session in sessions.filter(|session| which(session)) {
+                    session.active = false;
+                    session.updated_at = Utc::now();
+                    ended.push(session.id);
+                }
+                self.end_app_devices(|row| ended.contains(&row.session_id));
+            }
+        }
+
         #[derive(Clone, Default)]
         struct MemoryStorage {
             inner: Arc<Mutex<State>>,
         }
 
         impl MemoryStorage {
+            fn app_devices(
+                &self,
+                which: impl Fn(&auth_proto::AuthAppDevice) -> bool,
+            ) -> Vec<auth_proto::AuthAppDevice> {
+                let inner = self.inner.lock().expect("lock memory storage");
+                let rows = inner.app_devices.iter().filter(|row| which(row));
+                rows.cloned().collect()
+            }
+
             /// Moves every rotated refresh token's exchange into the
             /// past, past the reuse grace. Stands in for waiting.
             /// How many verifications have an identifier starting `prefix`.
@@ -2532,7 +2611,9 @@ pub mod email_password {
             members: HashMap<(Uuid, Uuid), AuthMember>,
             agent_links: HashMap<Uuid, auth_proto::AuthAgentLink>,
             devices: HashMap<Uuid, auth_proto::AuthDevice>,
-            app_devices: HashMap<(String, String), auth_proto::AuthAppDevice>,
+            app_devices: Vec<auth_proto::AuthAppDevice>,
+            introductions: Vec<auth_proto::AuthAppIntroduction>,
+            logins: HashMap<Uuid, auth_proto::AuthLogin>,
             account_orgs: HashMap<Uuid, auth_proto::AuthAccountOrg>,
             organization_roles: HashMap<(Uuid, String), AuthOrganizationRole>,
             teams: HashMap<Uuid, AuthTeam>,
@@ -2918,6 +2999,9 @@ pub mod email_password {
                 });
                 inner.two_factors.remove(&user_id);
                 inner.two_factor_attempts.remove(&user_id);
+                inner.app_devices.retain(|row| row.user_id != user_id);
+                inner.introductions.retain(|row| row.user_id != user_id);
+                inner.logins.retain(|_, login| login.user_id != user_id);
                 Ok(())
             }
 
@@ -3064,16 +3148,8 @@ pub mod email_password {
                 &self,
                 token_hash: &str,
             ) -> Result<(), AuthFlowError> {
-                if let Some(session) = self
-                    .inner
-                    .lock()
-                    .expect("lock memory storage")
-                    .sessions_by_token_hash
-                    .get_mut(token_hash)
-                {
-                    session.active = false;
-                    session.updated_at = Utc::now();
-                }
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                inner.end_sessions(|session| session.token_hash == token_hash);
                 Ok(())
             }
 
@@ -3082,12 +3158,7 @@ pub mod email_password {
                 session_id: Uuid,
             ) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                for session in inner.sessions_by_token_hash.values_mut() {
-                    if session.id == session_id {
-                        session.active = false;
-                        session.updated_at = Utc::now();
-                    }
-                }
+                inner.end_sessions(|session| session.id == session_id);
                 Ok(())
             }
 
@@ -3114,12 +3185,12 @@ pub mod email_password {
                 except_session_id: Uuid,
             ) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                for session in inner.sessions_by_token_hash.values_mut() {
-                    if session.user_id == user_id && session.id != except_session_id {
-                        session.active = false;
-                        session.updated_at = Utc::now();
-                    }
-                }
+                inner.end_sessions(|session| {
+                    session.user_id == user_id && session.id != except_session_id
+                });
+                inner.end_app_devices(|row| {
+                    row.user_id == user_id && row.session_id != except_session_id
+                });
                 Ok(())
             }
 
@@ -3128,12 +3199,8 @@ pub mod email_password {
                 user_id: Uuid,
             ) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                for session in inner.sessions_by_token_hash.values_mut() {
-                    if session.user_id == user_id {
-                        session.active = false;
-                        session.updated_at = Utc::now();
-                    }
-                }
+                inner.end_sessions(|session| session.user_id == user_id);
+                inner.end_app_devices(|row| row.user_id == user_id);
                 Ok(())
             }
 
@@ -3898,30 +3965,53 @@ pub mod email_password {
                 Ok(owned)
             }
 
-            async fn find_app_device(
+            async fn list_app_devices_by_key(
                 &self,
                 app: &str,
                 key: &str,
-            ) -> Result<Option<auth_proto::AuthAppDevice>, AuthFlowError> {
-                let inner = self.inner.lock().expect("lock memory storage");
-                Ok(inner.app_devices.get(&(app.into(), key.into())).cloned())
+            ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError> {
+                Ok(self.app_devices(|row| row.app == app && row.key == key))
+            }
+
+            async fn claim_app_introduction(
+                &self,
+                introduction: auth_proto::AuthAppIntroduction,
+            ) -> Result<bool, AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let held = inner.introductions.iter().find(|held| {
+                    held.app == introduction.app && held.login_id == introduction.login_id
+                });
+                let ours = held.is_none_or(|held| held.key == introduction.key);
+                if held.is_none() {
+                    inner.introductions.push(introduction);
+                }
+                Ok(ours)
             }
 
             async fn put_app_device(
                 &self,
                 device: auth_proto::AuthAppDevice,
+                login_at: chrono::DateTime<Utc>,
             ) -> Result<bool, AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let taken = inner.app_devices.values().any(|held| {
-                    held.app == device.app
-                        && held.session_id == device.session_id
-                        && held.key != device.key
+                let of_key = self.app_devices(|row| row.app == device.app && row.key == device.key);
+                let refused = of_key.iter().any(|row| {
+                    row.proved_at >= device.proved_at
+                        || row.taken_off_since(device.user_id, login_at)
                 });
-                if !taken {
-                    let at = (device.app.clone(), device.key.clone());
-                    inner.app_devices.insert(at, device);
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let session = inner
+                    .sessions_by_token_hash
+                    .values()
+                    .find(|session| session.id == device.session_id);
+                if refused || !session.is_some_and(|session| session.active) {
+                    return Ok(false);
                 }
-                Ok(!taken)
+                inner.app_devices.retain(|row| {
+                    (&row.app, &row.key, row.user_id) != (&device.app, &device.key, device.user_id)
+                });
+                inner.end_app_devices(|row| row.app == device.app && row.key == device.key);
+                inner.app_devices.push(device);
+                Ok(true)
             }
 
             async fn prove_app_device(
@@ -3931,8 +4021,10 @@ pub mod email_password {
                 at: i64,
             ) -> Result<bool, AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                let held = inner.app_devices.get_mut(&(app.into(), key.into()));
-                Ok(held.filter(|held| held.proved_at < at).is_some_and(|held| {
+                let held = inner.app_devices.iter_mut().find(|row| {
+                    row.app == app && row.key == key && row.ended_at.is_none() && row.proved_at < at
+                });
+                Ok(held.is_some_and(|held| {
                     held.proved_at = at;
                     held.last_seen_at = Utc::now();
                     true
@@ -3944,33 +4036,105 @@ pub mod email_password {
                 user_id: Uuid,
                 app: &str,
             ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError> {
-                let inner = self.inner.lock().expect("lock memory storage");
-                let mut out: Vec<_> = inner
-                    .app_devices
-                    .values()
-                    .filter(|held| held.user_id == user_id && held.app == app)
-                    .cloned()
-                    .collect();
-                out.sort_by_key(|held| held.created_at);
-                Ok(out)
+                Ok(self.app_devices(|row| {
+                    row.user_id == user_id && row.app == app && row.ended_at.is_none()
+                }))
             }
 
-            async fn delete_app_device(
+            async fn list_app_devices(
+                &self,
+            ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError> {
+                Ok(self.app_devices(|row| row.ended_at.is_none()))
+            }
+
+            async fn end_app_device(
                 &self,
                 user_id: Uuid,
                 app: &str,
                 key: &str,
-            ) -> Result<bool, AuthFlowError> {
+            ) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                let at = (app.to_owned(), key.to_owned());
-                let owned = inner
-                    .app_devices
-                    .get(&at)
-                    .is_some_and(|held| held.user_id == user_id);
-                if owned {
-                    inner.app_devices.remove(&at);
+                inner.end_app_devices(|row| {
+                    row.user_id == user_id && row.app == app && row.key == key
+                });
+                Ok(())
+            }
+
+            async fn revoke_sign_in(
+                &self,
+                sign_in: &str,
+                mark: Option<AuthVerificationCreate>,
+            ) -> Result<(), AuthFlowError> {
+                if let Some(mark) = mark {
+                    self.create_verification(mark).await?;
                 }
-                Ok(owned)
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                inner.end_app_devices(|row| row.sign_in.as_deref() == Some(sign_in));
+                Ok(())
+            }
+
+            async fn renew_session(&self, from: Uuid, to: Uuid) -> Result<(), AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let session = |id| {
+                    let mut sessions = inner.sessions_by_token_hash.values();
+                    sessions.find(|session| session.id == id).cloned()
+                };
+                let (Some(old), Some(new)) = (session(from), session(to)) else {
+                    return Ok(());
+                };
+                if !old.active {
+                    return Ok(());
+                }
+                if let Some(login) = inner.logins.get(&from).cloned() {
+                    let login = auth_proto::AuthLogin {
+                        session_id: to,
+                        ..login
+                    };
+                    inner.logins.insert(to, login);
+                }
+                for row in &mut inner.app_devices {
+                    if row.session_id == from && row.ended_at.is_none() {
+                        row.session_id = to;
+                        row.login_ends_at = new.expires_at;
+                    }
+                }
+                inner.end_sessions(|session| session.id == from);
+                Ok(())
+            }
+
+            async fn record_login(
+                &self,
+                login: auth_proto::AuthLogin,
+            ) -> Result<(), AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                inner.logins.insert(login.session_id, login);
+                Ok(())
+            }
+
+            async fn carry_login(
+                &self,
+                from: Uuid,
+                to: Uuid,
+                sign_in: &str,
+            ) -> Result<(), AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                if let Some(login) = inner.logins.get(&from).cloned() {
+                    let login = auth_proto::AuthLogin {
+                        session_id: to,
+                        sign_in: Some(sign_in.to_owned()),
+                        ..login
+                    };
+                    inner.logins.insert(to, login);
+                }
+                Ok(())
+            }
+
+            async fn find_login(
+                &self,
+                session_id: Uuid,
+            ) -> Result<Option<auth_proto::AuthLogin>, AuthFlowError> {
+                let inner = self.inner.lock().expect("lock memory storage");
+                Ok(inner.logins.get(&session_id).cloned())
             }
 
             async fn find_account_org(
@@ -13145,12 +13309,10 @@ pub mod email_otp {
             if input.create_session {
                 let second_factor_pending = user.two_factor_enabled;
                 let bundle = self
-                    .issue_session_with_state(
+                    .issue_login(
                         user,
                         input.ip_address,
                         input.user_agent,
-                        None,
-                        None,
                         // r[impl auth.twofactor.signin-required]
                         // Inactive when a second factor is owed, exactly as
                         // the password path does. Every one of these routes
@@ -13277,12 +13439,10 @@ pub mod phone_number {
             if input.create_session {
                 let second_factor_pending = user.two_factor_enabled;
                 let bundle = self
-                    .issue_session_with_state(
+                    .issue_login(
                         user,
                         input.ip_address,
                         input.user_agent,
-                        None,
-                        None,
                         // r[impl auth.twofactor.signin-required]
                         // Inactive when a second factor is owed, exactly as
                         // the password path does. Every one of these routes
@@ -13575,12 +13735,10 @@ pub mod siwe {
             };
             let second_factor_pending = user.two_factor_enabled;
             let bundle = self
-                .issue_session_with_state(
+                .issue_login(
                     user,
                     input.ip_address,
                     input.user_agent,
-                    None,
-                    None,
                     // r[impl auth.twofactor.signin-required]
                     // Inactive when a second factor is owed, exactly as
                     // the password path does. Every one of these routes
@@ -14108,12 +14266,10 @@ pub mod magic_link {
             self.storage.delete_verification(verification.id).await?;
             let second_factor_pending = user.two_factor_enabled;
             let bundle = self
-                .issue_session_with_state(
+                .issue_login(
                     user,
                     input.ip_address,
                     input.user_agent,
-                    None,
-                    None,
                     // r[impl auth.twofactor.signin-required]
                     // Inactive when a second factor is owed, exactly as
                     // the password path does. Every one of these routes
@@ -14765,8 +14921,17 @@ pub mod oidc_provider {
                 .find_user_by_id(user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            self.issue_session(user, None, input.user_agent, None, None)
-                .await
+            let from = claims.sid.parse::<uuid::Uuid>().ok();
+            let grant = grant.to_owned();
+            let bundle = self
+                .issue_session(user, None, input.user_agent, None, None)
+                .await?;
+            if let Some(from) = from {
+                self.storage
+                    .carry_login(from, bundle.session.id, &grant)
+                    .await?;
+            }
+            Ok(bundle)
         }
 
         fn oidc_client(&self, client_id: &str) -> Result<&OidcClientConfig, AuthFlowError> {
@@ -15062,15 +15227,15 @@ pub mod oidc_provider {
         /// or a stolen token reused again, adds no record. Writing a mark
         /// also deletes the verifications that have expired (marks, refresh
         /// tokens, codes, links), so they do not pile up.
+        ///
+        /// The app devices the sign-in introduced end with it, in the same
+        /// step and for good: they outlive the mark.
         async fn revoke_oidc_grant(&self, grant: &str) -> Result<(), AuthFlowError> {
-            if !self.oidc_grant_live(grant).await? {
-                return Ok(());
-            }
-            self.storage
-                .delete_expired_verifications(Utc::now())
-                .await?;
-            self.storage
-                .create_verification(AuthVerificationCreate {
+            if self.oidc_grant_live(grant).await? {
+                self.storage
+                    .delete_expired_verifications(Utc::now())
+                    .await?;
+                let mark = AuthVerificationCreate {
                     identifier: oidc_revoked_grant_identifier(&self.config.secret, grant),
                     value_hash: String::new(),
                     expires_at: crate::expiry::expires_in(
@@ -15080,9 +15245,12 @@ pub mod oidc_provider {
                             .saturating_add(self.config.oidc.access_token_ttl_seconds)
                             .saturating_add(300),
                     ),
-                })
-                .await?;
-            Ok(())
+                };
+                self.storage.revoke_sign_in(grant, Some(mark)).await?;
+            }
+            // Again with the mark there for all to see: a device that was
+            // being introduced as it was written.
+            self.storage.revoke_sign_in(grant, None).await
         }
 
         fn validate_oidc_client_secret(
@@ -15792,12 +15960,10 @@ pub mod oauth {
                     .ok_or(AuthFlowError::InvalidCredentials)?;
                 let second_factor_pending = user.two_factor_enabled;
                 let bundle = self
-                    .issue_session_with_state(
+                    .issue_login(
                         user,
                         input.ip_address,
                         input.user_agent,
-                        None,
-                        None,
                         // r[impl auth.twofactor.signin-required]
                         // Inactive when a second factor is owed, exactly as
                         // the password path does. Every one of these routes
@@ -15855,12 +16021,10 @@ pub mod oauth {
                 .await?;
             let second_factor_pending = user.two_factor_enabled;
             let bundle = self
-                .issue_session_with_state(
+                .issue_login(
                     user,
                     input.ip_address,
                     input.user_agent,
-                    None,
-                    None,
                     // r[impl auth.twofactor.signin-required]
                     // Inactive when a second factor is owed, exactly as
                     // the password path does. Every one of these routes
@@ -16279,7 +16443,7 @@ pub mod one_tap {
                     .await?
                     .ok_or(AuthFlowError::InvalidCredentials)?;
                 let bundle = self
-                    .issue_session(user, input.ip_address, input.user_agent, None, None)
+                    .issue_one_tap_session(user, input.ip_address, input.user_agent)
                     .await?;
                 let bundle = record_last_login_method(self, bundle, GOOGLE_PROVIDER_ID).await?;
                 return Ok(OneTapVerification {
@@ -16311,7 +16475,7 @@ pub mod one_tap {
                     })
                     .await?;
                 let bundle = self
-                    .issue_session(user, input.ip_address, input.user_agent, None, None)
+                    .issue_one_tap_session(user, input.ip_address, input.user_agent)
                     .await?;
                 let bundle = record_last_login_method(self, bundle, GOOGLE_PROVIDER_ID).await?;
                 return Ok(OneTapVerification {
@@ -16359,7 +16523,7 @@ pub mod one_tap {
                 })
                 .await?;
             let bundle = self
-                .issue_session(user, input.ip_address, input.user_agent, None, None)
+                .issue_one_tap_session(user, input.ip_address, input.user_agent)
                 .await?;
             let bundle = record_last_login_method(self, bundle, GOOGLE_PROVIDER_ID).await?;
             Ok(OneTapVerification {
@@ -18628,12 +18792,10 @@ pub mod passkeys {
                 .ok_or(AuthFlowError::InvalidCredentials)?;
             let second_factor_pending = user.two_factor_enabled;
             let bundle = self
-                .issue_session_with_state(
+                .issue_login(
                     user,
                     input.ip_address,
                     input.user_agent,
-                    None,
-                    None,
                     // r[impl auth.twofactor.signin-required]
                     // Inactive when a second factor is owed, exactly as
                     // the password path does. Every one of these routes

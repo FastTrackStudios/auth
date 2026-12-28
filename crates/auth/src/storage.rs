@@ -213,10 +213,36 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         user_id: uuid::Uuid,
     ) -> Result<Vec<AuthSession>, AuthFlowError>;
 
+    // Each of the four `deactivate_…` ends sessions for good, and in the
+    // same step the app devices they introduced (`auth_proto::app_device`).
+
     async fn deactivate_session_by_token_hash(&self, token_hash: &str)
     -> Result<(), AuthFlowError>;
 
     async fn deactivate_session_by_id(&self, session_id: uuid::Uuid) -> Result<(), AuthFlowError>;
+
+    /// Deactivate the session `from`, which `to` takes the place of: its
+    /// login's record and the app devices it introduced are `to`'s now. In
+    /// one step; if `from` was ended meanwhile, `to` gets neither.
+    async fn renew_session(&self, from: uuid::Uuid, to: uuid::Uuid) -> Result<(), AuthFlowError>;
+
+    /// Record that a person logged in, and with which session.
+    async fn record_login(&self, login: auth_proto::AuthLogin) -> Result<(), AuthFlowError>;
+
+    /// The session `to` was traded for a token of sign-in `sign_in`, made in
+    /// session `from`: `from`'s login is its too, with its time.
+    async fn carry_login(
+        &self,
+        from: uuid::Uuid,
+        to: uuid::Uuid,
+        sign_in: &str,
+    ) -> Result<(), AuthFlowError>;
+
+    /// The login a session is of. `None`: unknown, so an old one.
+    async fn find_login(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<Option<auth_proto::AuthLogin>, AuthFlowError>;
 
     async fn activate_session_by_token_hash(&self, token_hash: &str) -> Result<(), AuthFlowError>;
 
@@ -455,39 +481,60 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
 
     // ── An app's own devices (`auth_proto::app_device`) ───────────
 
-    /// The device with this key, whichever account it is on.
-    async fn find_app_device(
+    /// Every row of the key: the account it is on, and those it was on.
+    async fn list_app_devices_by_key(
         &self,
         app: &str,
         key: &str,
-    ) -> Result<Option<auth_proto::AuthAppDevice>, AuthFlowError>;
+    ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError>;
 
-    /// The device in place of whatever the same app and key had before.
-    /// `false`: its login has introduced another key of the app.
+    /// That a login has introduced this key to the app. `false`: it has
+    /// introduced another, whatever became of that one since.
+    async fn claim_app_introduction(
+        &self,
+        introduction: auth_proto::AuthAppIntroduction,
+    ) -> Result<bool, AuthFlowError>;
+
+    /// The device on its account by a login made at `login_at`, and its key
+    /// off any other. `false`, all found out in one step with the writing:
+    /// its session is over, its key was taken off this account since the
+    /// login, or its proof isn't later than the key's last.
     async fn put_app_device(
         &self,
         device: auth_proto::AuthAppDevice,
+        login_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, AuthFlowError>;
 
     /// The device has proved itself at `at`: seen now. `false`: it proved
-    /// itself then or later before, or isn't there. One conditional write,
-    /// so a proof counts once however many servers are asked.
+    /// itself then or later before, or is on no account. One conditional
+    /// write, so a proof counts once however many servers are asked.
     async fn prove_app_device(&self, app: &str, key: &str, at: i64) -> Result<bool, AuthFlowError>;
 
-    /// The account's devices of `app`, oldest first.
+    /// The devices of `app` that are on the account, oldest first.
     async fn list_app_devices_for_user(
         &self,
         user_id: uuid::Uuid,
         app: &str,
     ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError>;
 
-    /// Remove a device the account holds. `false` when there was none.
-    async fn delete_app_device(
+    /// Every device that is on an account.
+    async fn list_app_devices(&self) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError>;
+
+    /// The key is off the account from now on. The row stays, to say so.
+    async fn end_app_device(
         &self,
         user_id: uuid::Uuid,
         app: &str,
         key: &str,
-    ) -> Result<bool, AuthFlowError>;
+    ) -> Result<(), AuthFlowError>;
+
+    /// The devices sign-in `sign_in` introduced are off their account, and
+    /// `mark`, if given, says that it is revoked: in one step.
+    async fn revoke_sign_in(
+        &self,
+        sign_in: &str,
+        mark: Option<AuthVerificationCreate>,
+    ) -> Result<(), AuthFlowError>;
 
     async fn find_account_org(
         &self,

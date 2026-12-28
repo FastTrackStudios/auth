@@ -8,6 +8,7 @@ pub use auth_proto::*;
 pub mod backend_db {
     pub use auth_db::*;
 
+    mod app_devices;
     mod storage;
 
     pub use storage::AuthSeaOrmStorage;

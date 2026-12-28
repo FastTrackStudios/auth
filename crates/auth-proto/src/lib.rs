@@ -153,7 +153,10 @@ pub use service::prelude::*;
 pub use service::{AuthServiceDispatcher, auth_service_service_descriptor};
 
 // The device address book — a third trait, same shape.
-pub use app_device::{AppDevice, AppDeviceIntroduction, AppDevices, AuthAppDevice, DeviceProof};
+pub use app_device::{
+    AppDevice, AppDeviceIntroduction, AppDevices, AuthAppDevice, AuthAppIntroduction, AuthLogin,
+    DeviceProof,
+};
 #[cfg(feature = "vox")]
 pub use device::ensure_registered;
 pub use device::prelude::*;

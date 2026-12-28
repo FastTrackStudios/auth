@@ -15,8 +15,16 @@ r[auth.app-devices.introduce]
 A device's key MUST be put on an account only with a token of a login at
 most ten minutes old, from this server's own session or a first-party
 client's access token, together with the key's own proof. One login MUST
-introduce at most one key per app. A key introduced by another account's
-login MUST move to that account.
+introduce at most one key per app, also after that key was removed. A key
+introduced by another account's login MUST move to that account.
+
+r[auth.app-devices.login]
+A login is a person showing who they are: with a password, a passkey, a
+provider, or a code or link sent to them, and with the second factor where
+one is on. Its time MUST be recorded when it happens and carried unchanged
+into every session it is refreshed into or traded for. A session with no
+such record (an administrator acting as somebody, a guest, a device code's,
+one made by an older server) MUST count as old.
 
 r[auth.app-devices.proof]
 Every call MUST carry an Ed25519 signature by the device's key over text
@@ -33,12 +41,32 @@ refused with `permission_denied`, and learn nothing more.
 r[auth.app-devices.remove]
 A device on an account MUST be able to remove any of the account's devices
 for the same app, itself included. A removed key MUST be refused from then
-on, until a new login introduces it.
+on, until a login made after the removal introduces it. A login that was
+there already, used or not, MUST NOT: whoever removes a device expects it to
+stay away until its person signs in there again.
 
 r[auth.app-devices.ended]
-A device MUST be off the account once the login that introduced it was
-ended by its person or revoked. A login that only ran out does not end it.
+A device MUST be off the account for good once the login that introduced it
+was ended or revoked, and this MUST be recorded on the device in the same
+transaction: it doesn't depend on a session or a revocation record that is
+cleaned up later. Ending every session of an account ends all its devices. A
+session that is refreshed is not ended; its devices go with it. A login that
+only ran out does not end a device. One whose session is missing before it
+ran out counts as ended.
+
+r[auth.app-devices.settle]
+When the server starts it MUST record the ending of every device whose login
+was ended while a server ran that doesn't know of these devices.
 
 r[auth.app-devices.additions]
-The table MUST be recorded apart from the other migrations, so that a
-server from before it starts on a database that has it.
+The tables MUST be recorded apart from the other migrations, so that a
+server from before them starts on a database that has them.
+
+## Going back to an older server
+
+An older server runs on beside these tables and leaves them alone. What it
+ends is recorded when the newer one starts again, from the session's state
+and the sign-in's revocation record. The latter is kept for the lifetime of a
+refresh token: after a longer time on an older server, empty
+`auth_app_devices` before starting the newer one. Its devices then sign in
+again.
