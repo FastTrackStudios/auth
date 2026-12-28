@@ -453,6 +453,42 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         user_id: uuid::Uuid,
     ) -> Result<bool, AuthFlowError>;
 
+    // ── An app's own devices (`auth_proto::app_device`) ───────────
+
+    /// The device with this key, whichever account it is on.
+    async fn find_app_device(
+        &self,
+        app: &str,
+        key: &str,
+    ) -> Result<Option<auth_proto::AuthAppDevice>, AuthFlowError>;
+
+    /// The device in place of whatever the same app and key had before.
+    /// `false`: its login has introduced another key of the app.
+    async fn put_app_device(
+        &self,
+        device: auth_proto::AuthAppDevice,
+    ) -> Result<bool, AuthFlowError>;
+
+    /// The device has proved itself at `at`: seen now. `false`: it proved
+    /// itself then or later before, or isn't there. One conditional write,
+    /// so a proof counts once however many servers are asked.
+    async fn prove_app_device(&self, app: &str, key: &str, at: i64) -> Result<bool, AuthFlowError>;
+
+    /// The account's devices of `app`, oldest first.
+    async fn list_app_devices_for_user(
+        &self,
+        user_id: uuid::Uuid,
+        app: &str,
+    ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError>;
+
+    /// Remove a device the account holds. `false` when there was none.
+    async fn delete_app_device(
+        &self,
+        user_id: uuid::Uuid,
+        app: &str,
+        key: &str,
+    ) -> Result<bool, AuthFlowError>;
+
     async fn find_account_org(
         &self,
         user_id: uuid::Uuid,

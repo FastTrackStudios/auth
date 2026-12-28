@@ -45,6 +45,7 @@ Tracey.
 - [Two-factor authentication](two-factor.md)
 - [Passkeys and WebAuthn](passkeys.md)
 - [Device authorization](device-authorization.md)
+- [App devices](app-devices.md)
 - [API keys](api-keys.md)
 - [Bearer tokens](bearer.md)
 - [CAPTCHA](captcha.md)

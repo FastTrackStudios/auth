@@ -2532,6 +2532,7 @@ pub mod email_password {
             members: HashMap<(Uuid, Uuid), AuthMember>,
             agent_links: HashMap<Uuid, auth_proto::AuthAgentLink>,
             devices: HashMap<Uuid, auth_proto::AuthDevice>,
+            app_devices: HashMap<(String, String), auth_proto::AuthAppDevice>,
             account_orgs: HashMap<Uuid, auth_proto::AuthAccountOrg>,
             organization_roles: HashMap<(Uuid, String), AuthOrganizationRole>,
             teams: HashMap<Uuid, AuthTeam>,
@@ -3893,6 +3894,81 @@ pub mod email_password {
                 let owned = inner.devices.get(&id).is_some_and(|d| d.user_id == user_id);
                 if owned {
                     inner.devices.remove(&id);
+                }
+                Ok(owned)
+            }
+
+            async fn find_app_device(
+                &self,
+                app: &str,
+                key: &str,
+            ) -> Result<Option<auth_proto::AuthAppDevice>, AuthFlowError> {
+                let inner = self.inner.lock().expect("lock memory storage");
+                Ok(inner.app_devices.get(&(app.into(), key.into())).cloned())
+            }
+
+            async fn put_app_device(
+                &self,
+                device: auth_proto::AuthAppDevice,
+            ) -> Result<bool, AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let taken = inner.app_devices.values().any(|held| {
+                    held.app == device.app
+                        && held.session_id == device.session_id
+                        && held.key != device.key
+                });
+                if !taken {
+                    let at = (device.app.clone(), device.key.clone());
+                    inner.app_devices.insert(at, device);
+                }
+                Ok(!taken)
+            }
+
+            async fn prove_app_device(
+                &self,
+                app: &str,
+                key: &str,
+                at: i64,
+            ) -> Result<bool, AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let held = inner.app_devices.get_mut(&(app.into(), key.into()));
+                Ok(held.filter(|held| held.proved_at < at).is_some_and(|held| {
+                    held.proved_at = at;
+                    held.last_seen_at = Utc::now();
+                    true
+                }))
+            }
+
+            async fn list_app_devices_for_user(
+                &self,
+                user_id: Uuid,
+                app: &str,
+            ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError> {
+                let inner = self.inner.lock().expect("lock memory storage");
+                let mut out: Vec<_> = inner
+                    .app_devices
+                    .values()
+                    .filter(|held| held.user_id == user_id && held.app == app)
+                    .cloned()
+                    .collect();
+                out.sort_by_key(|held| held.created_at);
+                Ok(out)
+            }
+
+            async fn delete_app_device(
+                &self,
+                user_id: Uuid,
+                app: &str,
+                key: &str,
+            ) -> Result<bool, AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let at = (app.to_owned(), key.to_owned());
+                let owned = inner
+                    .app_devices
+                    .get(&at)
+                    .is_some_and(|held| held.user_id == user_id);
+                if owned {
+                    inner.app_devices.remove(&at);
                 }
                 Ok(owned)
             }

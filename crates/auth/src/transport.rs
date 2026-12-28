@@ -1055,6 +1055,30 @@ pub mod vox {
         async fn forget_device(&self, token: String, device_id: Uuid) -> Result<(), AuthFlowError> {
             self.auth.forget_device(&token, device_id).await
         }
+
+        async fn introduce_app_device(
+            &self,
+            token: String,
+            device: auth_proto::AppDeviceIntroduction,
+            proof: auth_proto::DeviceProof,
+        ) -> Result<auth_proto::AppDevices, AuthFlowError> {
+            self.auth.introduce_app_device(&token, device, proof).await
+        }
+
+        async fn list_app_devices(
+            &self,
+            proof: auth_proto::DeviceProof,
+        ) -> Result<auth_proto::AppDevices, AuthFlowError> {
+            self.auth.list_app_devices(proof).await
+        }
+
+        async fn remove_app_device(
+            &self,
+            key: String,
+            proof: auth_proto::DeviceProof,
+        ) -> Result<auth_proto::AppDevices, AuthFlowError> {
+            self.auth.remove_app_device(&key, proof).await
+        }
     }
 
     /// The organization surface over the same engine. Each method

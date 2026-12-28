@@ -13,6 +13,7 @@ pub mod backend_db {
     pub use storage::AuthSeaOrmStorage;
 }
 
+pub mod app_devices;
 pub mod commands;
 pub mod config;
 pub mod crypto;

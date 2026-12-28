@@ -29,7 +29,7 @@ fn invalid(what: &str) -> AuthFlowError {
 
 /// A device name a person typed or the OS gave: trimmed, one line,
 /// bounded.
-fn clean_name(raw: &str) -> Result<String, AuthFlowError> {
+pub(crate) fn clean_name(raw: &str) -> Result<String, AuthFlowError> {
     let name: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
     if name.is_empty() || name.chars().count() > NAME_MAX {
         return Err(invalid("a device needs a name of at most 80 characters"));
@@ -37,7 +37,7 @@ fn clean_name(raw: &str) -> Result<String, AuthFlowError> {
     Ok(name)
 }
 
-fn clean_platform(raw: &str) -> Result<String, AuthFlowError> {
+pub(crate) fn clean_platform(raw: &str) -> Result<String, AuthFlowError> {
     let p = raw.trim().to_ascii_lowercase();
     let ok = !p.is_empty()
         && p.len() <= PLATFORM_MAX
@@ -69,7 +69,7 @@ const RELAY_URL_MAX: usize = 512;
 
 /// An iroh relay's URL: `https://` (or `http://` for a local relay), no
 /// whitespace. Only its shape is checked; the dialler connects to it.
-fn clean_relay(raw: Option<String>) -> Result<Option<String>, AuthFlowError> {
+pub(crate) fn clean_relay(raw: Option<String>) -> Result<Option<String>, AuthFlowError> {
     let Some(url) = raw.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()) else {
         return Ok(None);
     };

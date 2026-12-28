@@ -19,7 +19,7 @@
 use architect_auth::vox_host::VoxRouter;
 use architect_auth::{
     ArchitectAuth, AuthStorage,
-    db::{AuthSeaOrmStorage, Migrator},
+    db::{self, AuthSeaOrmStorage},
     transport::{AuthCookieConfig, vox::AuthVoxService},
 };
 use axum::{
@@ -28,7 +28,6 @@ use axum::{
     routing::get,
 };
 use sea_orm::DatabaseConnection;
-use sea_orm_migration::MigratorTrait as _;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -123,7 +122,7 @@ pub async fn build(config: &ServerConfig) -> eyre::Result<AuthServer> {
 
     if config.run_migrations {
         tracing::info!("running auth migrations");
-        Migrator::up(&db, None)
+        db::migrate(&db)
             .await
             .map_err(|error| eyre::eyre!("auth migrations: {error}"))?;
     }

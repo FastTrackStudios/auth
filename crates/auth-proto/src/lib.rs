@@ -4,6 +4,7 @@
 pub mod account;
 pub mod agent_link;
 pub mod api_key;
+pub mod app_device;
 pub mod audit_event;
 pub mod device;
 pub mod email_change;
@@ -152,6 +153,7 @@ pub use service::prelude::*;
 pub use service::{AuthServiceDispatcher, auth_service_service_descriptor};
 
 // The device address book — a third trait, same shape.
+pub use app_device::{AppDevice, AppDeviceIntroduction, AppDevices, AuthAppDevice, DeviceProof};
 #[cfg(feature = "vox")]
 pub use device::ensure_registered;
 pub use device::prelude::*;

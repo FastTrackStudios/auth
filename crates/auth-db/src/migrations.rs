@@ -17,6 +17,35 @@ impl MigratorTrait for Migrator {
     }
 }
 
+// r[impl auth.app-devices.additions]
+/// The tables no older server knows of, in a migration table of their own.
+///
+/// `sea-orm-migration` refuses to start on a database that records a
+/// migration it doesn't have, so one more entry in [`Migrator`] would keep
+/// the server of before from being put back.
+pub struct AdditionsMigrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for AdditionsMigrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![Box::new(m20261228_000001_create_app_devices::Migration)]
+    }
+
+    fn migration_table_name() -> DynIden {
+        Alias::new("auth_additions_migrations").into_iden()
+    }
+}
+
+/// Every table a server needs: [`Migrator`]'s, then [`AdditionsMigrator`]'s.
+///
+/// # Errors
+///
+/// What the database refused.
+pub async fn migrate(db: &sea_orm::DatabaseConnection) -> Result<(), DbErr> {
+    Migrator::up(db, None).await?;
+    AdditionsMigrator::up(db, None).await
+}
+
 /// A device says which iroh relay it is reachable through, so another
 /// device dials it without a discovery round.
 mod m20261024_000001_device_relay_url {
@@ -994,7 +1023,7 @@ mod tests {
     use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
     use sea_orm_migration::MigratorTrait;
 
-    use super::Migrator;
+    use super::{AdditionsMigrator, Migrator, migrate};
 
     // r[verify auth.storage.migrations-create-tables]
     // r[verify auth.storage.unique-indexes]
@@ -1011,6 +1040,20 @@ mod tests {
         Migrator::down(&db, None)
             .await
             .expect("roll back auth migrations");
+    }
+
+    /// The server of before runs [`Migrator`] alone, on a database that has
+    /// the additions: put back, it starts; and the newer one after it.
+    #[tokio::test]
+    async fn the_server_of_before_starts_beside_the_additions() {
+        let db = Database::connect("sqlite::memory:").await.expect("sqlite");
+        migrate(&db).await.expect("the newer server");
+        Migrator::up(&db, None).await.expect("the one of before");
+        migrate(&db).await.expect("and the newer one again");
+        AdditionsMigrator::down(&db, None)
+            .await
+            .expect("the additions taken out");
+        Migrator::up(&db, None).await.expect("the one of before");
     }
 
     // r[verify auth.storage.migration-compatibility]
@@ -1430,5 +1473,105 @@ mod m20261019_000001_create_devices {
         DisplayName,
         FirstDeviceId,
         CreatedAt,
+    }
+}
+
+/// An app's own devices on an account (`auth_proto::app_device`). A table of
+/// its own: a server of before runs on beside it.
+mod m20261228_000001_create_app_devices {
+    use sea_orm_migration::prelude::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &'static str {
+            "m20261228_000001_create_app_devices"
+        }
+    }
+
+    fn text<T: IntoIden>(col: T) -> ColumnDef {
+        ColumnDef::new(col).string().not_null().to_owned()
+    }
+
+    fn ts<T: IntoIden>(col: T) -> ColumnDef {
+        ColumnDef::new(col)
+            .timestamp_with_time_zone()
+            .not_null()
+            .to_owned()
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            use AuthAppDevices as D;
+            manager
+                .create_table(
+                    Table::create()
+                        .table(D::Table)
+                        .if_not_exists()
+                        .col(ColumnDef::new(D::Id).uuid().not_null().primary_key())
+                        .col(ColumnDef::new(D::UserId).uuid().not_null())
+                        .col(text(D::App))
+                        .col(text(D::Key))
+                        .col(text(D::Name))
+                        .col(text(D::Platform))
+                        .col(ColumnDef::new(D::RelayUrl).string().null())
+                        .col(ColumnDef::new(D::SessionId).uuid().not_null())
+                        .col(ColumnDef::new(D::SignIn).string().null())
+                        .col(ColumnDef::new(D::ProvedAt).big_integer().not_null())
+                        .col(ts(D::CreatedAt))
+                        .col(ts(D::LastSeenAt))
+                        .to_owned(),
+                )
+                .await?;
+            // One row a key, and one key a login: the database holds both,
+            // whoever asks at the same moment.
+            for (name, first, second, unique) in [
+                ("idx_auth_app_devices_key", D::App, D::Key, true),
+                ("idx_auth_app_devices_login", D::App, D::SessionId, true),
+                ("idx_auth_app_devices_user", D::App, D::UserId, false),
+            ] {
+                let mut index = Index::create();
+                index
+                    .name(name)
+                    .table(D::Table)
+                    .col(first)
+                    .col(second)
+                    .if_not_exists();
+                if unique {
+                    index.unique();
+                }
+                manager.create_index(index).await?;
+            }
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            manager
+                .drop_table(
+                    Table::drop()
+                        .table(AuthAppDevices::Table)
+                        .if_exists()
+                        .to_owned(),
+                )
+                .await
+        }
+    }
+
+    #[derive(Iden)]
+    enum AuthAppDevices {
+        Table,
+        Id,
+        UserId,
+        App,
+        Key,
+        Name,
+        Platform,
+        RelayUrl,
+        SessionId,
+        SignIn,
+        ProvedAt,
+        CreatedAt,
+        LastSeenAt,
     }
 }
