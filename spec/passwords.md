@@ -30,6 +30,9 @@ changing credentials.
 r[auth.password.reset-single-use]
 Password reset tokens MUST be single-use.
 
+r[auth.password.reset-invalidates]
+A completed password reset MUST end every session of the account.
+
 r[auth.password.reset-generic-response]
 Requesting a password reset for an unknown email MUST return the same
 public response shape as requesting one for a known email.
