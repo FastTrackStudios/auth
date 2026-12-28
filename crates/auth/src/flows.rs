@@ -11125,6 +11125,67 @@ pub mod email_password {
             .expect("generate code")
         }
 
+        // r[verify auth.twofactor.ended-session]
+        #[tokio::test]
+        async fn a_second_factor_does_not_bring_an_ended_session_back() {
+            let auth = auth();
+            let person = user(&auth, "ada@example.com").await;
+            let enrollment = auth
+                .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
+                    session_token: person.token.clone(),
+                    account_label: "ada@example.com".into(),
+                    issuer: "FastTrackStudio".into(),
+                })
+                .await
+                .expect("begin enrollment");
+            auth.confirm_two_factor(ConfirmTwoFactor {
+                session_token: person.token.clone(),
+                code: totp_code(&enrollment.secret),
+            })
+            .await
+            .expect("confirm");
+            let sign_in = || async {
+                let input = SignInEmailPassword {
+                    email: "ada@example.com".into(),
+                    password: "correct horse battery staple".into(),
+                    ip_address: None,
+                    user_agent: None,
+                };
+                auth.sign_in_email_password(input).await.expect("sign in")
+            };
+            let mut codes = enrollment.backup_codes.into_iter();
+            let mut verify = |token: &str| {
+                auth.verify_two_factor(VerifyTwoFactor {
+                    session_token: token.to_owned(),
+                    code: codes.next().expect("a code"),
+                })
+            };
+            let sign_out = |token: &str| {
+                auth.sign_out(SignOut {
+                    token: token.to_owned(),
+                })
+            };
+
+            // One that was on, and one given up while it was owed.
+            sign_out(&person.token).await.expect("sign out");
+            let given_up = sign_in().await;
+            sign_out(&given_up.token).await.expect("sign out");
+            for token in [&person.token, &given_up.token] {
+                let refused = verify(token).await;
+                assert!(matches!(refused, Err(AuthFlowError::SessionExpired)));
+                let current = auth.current_session(CurrentSession {
+                    token: token.clone(),
+                });
+                assert!(current.await.is_err());
+            }
+
+            // One that is owed still comes on, and may be asked again.
+            let owed = sign_in().await;
+            for _ in 0..2 {
+                verify(&owed.token).await.expect("the second factor");
+            }
+        }
+
         // r[verify auth.twofactor.rate-limit]
         #[tokio::test]
         async fn fumbling_the_second_factor_locks_you_out_only_for_a_while() {
@@ -19272,6 +19333,7 @@ pub mod two_factor {
         // r[impl auth.twofactor.signin-required]
         // r[impl auth.twofactor.backup-codes-single-use]
         // r[impl auth.twofactor.rate-limit]
+        // r[impl auth.twofactor.ended-session]
         pub async fn verify_two_factor(&self, input: VerifyTwoFactor) -> Result<(), AuthFlowError> {
             let token_hash = hash_token(&self.config.secret, &input.session_token);
             let session = self
@@ -19280,6 +19342,11 @@ pub mod two_factor {
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
             if session.expires_at <= chrono::Utc::now() {
+                return Err(AuthFlowError::SessionExpired);
+            }
+            // One that waits for its second factor is as it was made; one
+            // that is off and was changed since has been ended.
+            if !session.active && session.updated_at != session.created_at {
                 return Err(AuthFlowError::SessionExpired);
             }
             self.verify_second_factor_for_user(session.user_id, &input.code)

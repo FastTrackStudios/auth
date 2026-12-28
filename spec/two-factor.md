@@ -21,6 +21,10 @@ r[auth.twofactor.signin-required]
 Users with two-factor enabled MUST complete a second-factor challenge
 before a normal active session is issued.
 
+r[auth.twofactor.ended-session]
+A second factor MUST complete only a sign-in that waits for it. It MUST NOT
+make a session active that was signed out or revoked.
+
 r[auth.twofactor.backup-codes-hash]
 Backup codes MUST be stored only as hashes.
 
