@@ -1,4 +1,4 @@
-import { PEOPLE, expect, sheet, signIn, signUpFresh, test } from "./fixtures";
+import { confirmIn, PEOPLE, expect, sheet, signIn, signUpFresh, test } from "./fixtures";
 
 /**
  * These use Chrome's *virtual authenticator* over CDP — a software
@@ -33,7 +33,7 @@ test.describe("passkeys", () => {
   test("the controls stay hidden until the browser proves it has the API", async ({
     signedIn: page,
   }) => {
-    await page.goto("/account/passkeys");
+    await confirmIn(page, "/account/passkeys");
     // Present in the HTML, revealed by the script. A browser without
     // `navigator.credentials` keeps them hidden and shows no dead
     // buttons — which is the whole reason they ship hidden.
@@ -45,7 +45,7 @@ test.describe("passkeys", () => {
     const email = await signUpFresh(page);
     await withAuthenticator(page);
 
-    await page.goto("/account/passkeys");
+    await confirmIn(page, "/account/passkeys");
     await expect(page.getByText(/no passkeys yet/i)).toBeVisible();
     await page.getByLabel("Name").fill("Virtual key");
     await page.getByRole("button", { name: /add a passkey/i }).click();
@@ -72,7 +72,7 @@ test.describe("passkeys", () => {
   test("removing a passkey is a plain form and needs no script", async ({ page }) => {
     await signUpFresh(page);
     await withAuthenticator(page);
-    await page.goto("/account/passkeys");
+    await confirmIn(page, "/account/passkeys");
     await page.getByLabel("Name").fill("Doomed key");
     await page.getByRole("button", { name: /add a passkey/i }).click();
     await expect(page.getByRole("cell", { name: "Doomed key" })).toBeVisible();

@@ -17,6 +17,7 @@
 //! parked and the public key the server stored. The handle names which
 //! ceremony; it does not authorise anything on its own.
 
+use architect_auth::proto::AuthFlowError;
 use architect_auth::{
     AuthStorage, BeginPasskeyAuthentication, BeginPasskeyRegistration,
     CompletePasskeyAuthentication, CompletePasskeyRegistration, DeletePasskey, ListPasskeys,
@@ -91,6 +92,7 @@ where
     let Some(token) = token_of(&headers, &state.cookie) else {
         return sign_in_first(PATH);
     };
+    let confirmed = state.auth.require_confirmed(&token).await.is_ok();
     let Ok(passkeys) = state
         .auth
         .list_passkeys(ListPasskeys {
@@ -120,6 +122,7 @@ where
                         credential_id: passkey.credential_id,
                     })
                     .collect::<Vec<_>>(),
+                confirmed,
                 flash: Flash::from_query(q.ok.as_deref(), q.error.as_deref()),
             }
         },
@@ -146,6 +149,10 @@ where
             "handle": challenge.handle,
         }))
         .into_response(),
+        Err(AuthFlowError::VerificationRequired) => refuse(
+            StatusCode::FORBIDDEN,
+            "Confirm it's you first: open this page again.",
+        ),
         Err(error) => refuse(StatusCode::BAD_REQUEST, &message(&error)),
     }
 }
@@ -309,7 +316,7 @@ pub fn SignInButton(return_to: String) -> Element {
 }
 
 #[component]
-fn PasskeysView(rows: Vec<PasskeyRow>, flash: Option<Flash>) -> Element {
+fn PasskeysView(rows: Vec<PasskeyRow>, confirmed: bool, flash: Option<Flash>) -> Element {
     rsx! {
         FlashLine { flash }
 
@@ -362,10 +369,14 @@ fn PasskeysView(rows: Vec<PasskeyRow>, flash: Option<Flash>) -> Element {
             p { class: "hint",
                 "Your device will ask you to confirm. The key never leaves it — this site only ever sees the public half."
             }
+            if !confirmed {
+                a { class: "button", href: crate::confirm::path(PATH), "Confirm it's you first" }
+            } else {
             div { class: "stack",
                 label { r#for: "passkey-name", "Name" }
                 input { id: "passkey-name", placeholder: "My phone" }
                 button { r#type: "button", id: "passkey-register", "Add a passkey" }
+            }
             }
             p { id: "passkey-status", hidden: true }
         }

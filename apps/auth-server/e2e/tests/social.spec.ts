@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 
-import { expect, sheet, signUpFresh, test } from "./fixtures";
+import { confirmIn, expect, sheet, signUpFresh, test } from "./fixtures";
 
 /**
  * Social sign-in, through the mock provider the config starts.
@@ -65,7 +65,7 @@ test("TONE3000 links to an account and the page names the handle", async ({ page
 
 test("an unlinked provider can be linked and unlinked again", async ({ page }) => {
   await signUpFresh(page);
-  await page.goto("/account");
+  await confirmIn(page, "/account");
   await sheet(page).getByRole("link", { name: "Link Google" }).click();
   const handle = await pickSomebodyNew(page);
   await expect(sheet(page)).toContainText(`Linked as ${handle}`);

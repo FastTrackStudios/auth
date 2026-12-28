@@ -119,7 +119,7 @@ where
         })
         .await
     {
-        return flash_to(PATH, &Flash::Error(message(&error)));
+        return crate::confirm::refused(PATH, &error);
     }
     match state
         .auth

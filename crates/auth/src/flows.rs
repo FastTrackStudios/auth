@@ -69,17 +69,10 @@ pub mod admin {
             Ok(ListUsersResult { users, total })
         }
 
-        /// Enumerate the members of THIS org (the store is org-scoped by
-        /// the `/org/<slug>/vox` mount).
-        ///
-        /// Backend for `AuthService::list_org_members`. Auth is NOT
-        /// required — the endpoint already scopes the org, and a session
-        /// token is per-org, so a cross-org viewer's token (or none) must
-        /// not gate the read. When the caller HAS a valid session for
-        /// this org AND the org has real membership rows, those are used
-        /// (precise roles); otherwise it enumerates the store's users
-        /// with role `"member"`. Guest/anonymous accounts and duplicate
-        /// people are dropped either way.
+        /// The members of the caller's active organization: what
+        /// `AuthService::list_org_members` answers. Only to its members, and
+        /// nobody where no organization is active. Guest accounts and
+        /// duplicate people are left out.
         pub(crate) async fn org_members_for_token(
             &self,
             token: String,
@@ -99,69 +92,34 @@ pub mod admin {
                 (name, email)
             }
 
-            // A VALID SESSION FOR THIS ORG IS REQUIRED.
-            //
-            // This method is reachable without a session on any lane that
-            // treats `AuthService` as public (Task's org lane does, so the
-            // sign-in path stays usable). The enumerate-everything
-            // fallback below therefore used to answer ANONYMOUS callers:
-            // every user's name, email and id, for every org, over the
-            // internet, even with permission enforcement on. Verified on
-            // production 2026-08-08 with a CLI holding no credentials.
-            //
-            // The fallback itself is still right for its actual purpose —
-            // an org whose users predate membership rows — so it is kept,
-            // but now only behind a session that validates HERE. A
-            // foreign token doesn't (each org has its own auth store), so
-            // this also stops one org's members being read with another
-            // org's session.
             let Ok(bundle) = self.current_session(CurrentSession { token }).await else {
                 return Err(AuthFlowError::PermissionDenied);
             };
-            // Precise path: valid session for THIS org + real membership rows.
-            if let Some(org_id) = bundle.session.active_organization_id {
-                let members = self.storage.list_members_by_organization(org_id).await?;
-                if !members.is_empty() {
-                    let mut out = Vec::with_capacity(members.len());
-                    for member in members {
-                        let user = self.storage.find_user_by_id(member.user_id).await?;
-                        let (name, email) = match &user {
-                            Some(user) => display(user),
-                            None => (short_id(member.user_id), String::new()),
-                        };
-                        if member_excluded(&name, &email) {
-                            continue;
-                        }
-                        out.push(OrgMember {
-                            user_id: member.user_id,
-                            name,
-                            email,
-                            role: member.role,
-                        });
-                    }
-                    return Ok(dedupe_members(out));
-                }
+            let Some(org_id) = bundle.session.active_organization_id else {
+                return Ok(Vec::new());
+            };
+            // It stays active in a session after the person has left.
+            let members = self.storage.list_members_by_organization(org_id).await?;
+            if !members.iter().any(|one| one.user_id == bundle.user.id) {
+                return Err(AuthFlowError::PermissionDenied);
             }
-
-            // Fallback: a validated session, but this org keeps no
-            // membership rows — enumerate its users. Anonymous callers
-            // never reach here.
-            let (users, _total) = self.storage.list_users(0, 1000).await?;
-            let out = users
-                .into_iter()
-                .filter_map(|user| {
-                    let (name, email) = display(&user);
-                    if member_excluded(&name, &email) {
-                        return None;
-                    }
-                    Some(OrgMember {
-                        user_id: user.id,
-                        name,
-                        email,
-                        role: "member".to_string(),
-                    })
-                })
-                .collect();
+            let mut out = Vec::with_capacity(members.len());
+            for member in members {
+                let user = self.storage.find_user_by_id(member.user_id).await?;
+                let (name, email) = match &user {
+                    Some(user) => display(user),
+                    None => (short_id(member.user_id), String::new()),
+                };
+                if member_excluded(&name, &email) {
+                    continue;
+                }
+                out.push(OrgMember {
+                    user_id: member.user_id,
+                    name,
+                    email,
+                    role: member.role,
+                });
+            }
             Ok(dedupe_members(out))
         }
 
@@ -1967,6 +1925,7 @@ pub mod email_password {
             &self,
             input: ChangeEmail,
         ) -> Result<auth_proto::AuthUser, AuthFlowError> {
+            self.require_confirmed(&input.session_token).await?;
             let bundle = self
                 .current_session(CurrentSession {
                     token: input.session_token,
@@ -2225,21 +2184,14 @@ pub mod email_password {
             &self,
             input: auth_proto::service::MigrateUserEmailRequest,
         ) -> Result<auth_proto::AuthUser, AuthFlowError> {
-            // Same contract as the vox transport: the session authorizes
-            // the call and names who performed it.
-            let caller = Self::current_session(
-                self,
-                CurrentSession {
-                    token: input.session_token,
-                },
-            )
-            .await?;
+            // Same contract as the vox transport.
+            let caller = self.require_admin(&input.session_token).await?;
             Self::migrate_user_email(
                 self,
                 MigrateUserEmail {
                     user_id: input.user_id,
                     new_email: input.new_email,
-                    changed_by: Some(caller.user.id),
+                    changed_by: Some(caller.id),
                     reason: input.reason,
                 },
             )
@@ -2250,13 +2202,7 @@ pub mod email_password {
             &self,
             input: auth_proto::service::EmailHistoryRequest,
         ) -> Result<Vec<auth_proto::email_change::AuthEmailChange>, AuthFlowError> {
-            Self::current_session(
-                self,
-                CurrentSession {
-                    token: input.session_token,
-                },
-            )
-            .await?;
+            self.require_admin(&input.session_token).await?;
             Self::list_email_history(self, input.user_id).await
         }
 
@@ -7074,6 +7020,9 @@ pub mod email_password {
                 })
                 .await
                 .expect("sign in");
+            auth.confirm_session(&signed_in.token, "correct horse battery staple")
+                .await
+                .expect("confirm");
             auth.change_email(ChangeEmail {
                 session_token: signed_in.token,
                 new_email: "self-new@example.com".into(),
@@ -7313,6 +7262,9 @@ pub mod email_password {
                 .await;
             assert!(matches!(reused, Err(AuthFlowError::InvalidCredentials)));
 
+            auth.confirm_session(&bundle.token, "correct horse battery staple")
+                .await
+                .expect("confirm");
             let changed = auth
                 .change_email(ChangeEmail {
                     session_token: bundle.token,
@@ -7540,6 +7492,9 @@ pub mod email_password {
                 })
                 .await
                 .expect("create user");
+            auth.confirm_session(&user.token, "correct horse battery staple")
+                .await
+                .expect("confirm");
             let updated = auth
                 .update_phone_number(UpdatePhoneNumber {
                     session_token: user.token.clone(),
@@ -7702,6 +7657,9 @@ pub mod email_password {
                 })
                 .await
                 .expect("create password user");
+            auth.confirm_session(&password_user.token, "correct horse battery staple")
+                .await
+                .expect("confirm");
             let (link_wallet, link_address) = crate::flows::siwe::test_wallet(9);
             let link_address = link_address.as_str();
             let link_nonce = auth
@@ -9754,6 +9712,15 @@ pub mod email_password {
             session_token: &str,
             name: &str,
         ) -> Result<auth_proto::AuthPasskey, AuthFlowError> {
+            let answer = match auth.confirm_with(session_token).await? {
+                crate::confirm::ConfirmWith::CodeTo(email) => {
+                    auth.send_email_otp(SendEmailOtp { email }).await?.token
+                }
+                _ => "correct horse battery staple".into(),
+            };
+            auth.confirm_session(session_token, &answer)
+                .await
+                .expect("confirm");
             let challenge = auth
                 .begin_passkey_registration(BeginPasskeyRegistration {
                     session_token: session_token.to_owned(),
@@ -10122,6 +10089,9 @@ pub mod email_password {
             let mallory = user(&auth, "mallory@example.com").await;
             let mut authenticator = authenticator();
 
+            auth.confirm_session(&ada.token, "correct horse battery staple")
+                .await
+                .expect("confirm");
             let challenge = auth
                 .begin_passkey_registration(BeginPasskeyRegistration {
                     session_token: ada.token.clone(),
@@ -13240,6 +13210,7 @@ pub mod phone_number {
             &self,
             input: UpdatePhoneNumber,
         ) -> Result<AuthUser, AuthFlowError> {
+            self.require_confirmed(&input.session_token).await?;
             let bundle = self
                 .current_session(CurrentSession {
                     token: input.session_token,
@@ -13520,6 +13491,7 @@ pub mod siwe {
 
         // r[impl auth.siwe.address-link]
         pub async fn link_siwe_address(&self, input: LinkSiweAddress) -> Result<(), AuthFlowError> {
+            self.require_confirmed(&input.session_token).await?;
             let bundle = self
                 .current_session(CurrentSession {
                     token: input.session_token,
@@ -18236,6 +18208,7 @@ pub mod passkeys {
             &self,
             input: BeginPasskeyRegistration,
         ) -> Result<PasskeyChallenge, AuthFlowError> {
+            self.require_confirmed(&input.session_token).await?;
             let session = self
                 .current_session(CurrentSession {
                     token: input.session_token,

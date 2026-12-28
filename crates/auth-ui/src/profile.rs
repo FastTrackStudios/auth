@@ -161,7 +161,7 @@ where
             PATH,
             &Flash::Ok("Check the new address for a confirmation link.".into()),
         ),
-        Err(error) => flash_to(PATH, &Flash::Error(message(&error))),
+        Err(error) => crate::confirm::refused(PATH, &error),
     }
 }
 

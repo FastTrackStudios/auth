@@ -166,10 +166,35 @@ async fn sign_up(app: &axum::Router, email: &str) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body");
-    serde_json::from_slice::<serde_json::Value>(&bytes).expect("json")["token"]
+    let session = serde_json::from_slice::<serde_json::Value>(&bytes).expect("json")["token"]
         .as_str()
         .expect("token")
-        .to_owned()
+        .to_owned();
+    confirmed(app, session).await
+}
+
+/// Confirm a session with its password (`/account/confirm`), as linking a
+/// provider asks.
+async fn confirmed(app: &axum::Router, session: String) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/account/confirm")
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {session}"),
+                )
+                .body(Body::from("password=correct-horse-battery-staple"))
+                .unwrap(),
+        )
+        .await
+        .expect("confirm");
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    session
 }
 
 /// Run a whole flow through the mock and return the callback's response.

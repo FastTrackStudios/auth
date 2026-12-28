@@ -15,6 +15,7 @@ pub mod backend_db {
 
 pub mod commands;
 pub mod config;
+pub mod confirm;
 pub mod crypto;
 pub mod devices;
 pub mod expiry;

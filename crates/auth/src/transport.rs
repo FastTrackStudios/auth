@@ -954,23 +954,18 @@ pub mod vox {
             &self,
             input: auth_proto::service::MigrateUserEmailRequest,
         ) -> Result<AuthUser, AuthFlowError> {
-            // The session is the authorization: it must validate against
-            // THIS org's store. `migrate_user_email` itself takes no
-            // session — it is a storage operation — so the check has to
-            // happen here, at the network edge.
-            let caller = self
-                .auth
-                .current_session(CurrentSession {
-                    token: input.session_token,
-                })
-                .await?;
+            // An admin's. `migrate_user_email` itself takes no session (it
+            // is a storage operation), so the check has to happen here, at
+            // the network edge. An operator without an admin account runs
+            // that where the database is, not through this call.
+            let caller = self.auth.require_admin(&input.session_token).await?;
             self.auth
                 .migrate_user_email(MigrateUserEmail {
                     user_id: input.user_id,
                     new_email: input.new_email,
                     // Who did it, from the validated session rather than
                     // anything the caller supplied.
-                    changed_by: Some(caller.user.id),
+                    changed_by: Some(caller.id),
                     reason: input.reason,
                 })
                 .await
@@ -980,11 +975,7 @@ pub mod vox {
             &self,
             input: auth_proto::service::EmailHistoryRequest,
         ) -> Result<Vec<auth_proto::email_change::AuthEmailChange>, AuthFlowError> {
-            self.auth
-                .current_session(CurrentSession {
-                    token: input.session_token,
-                })
-                .await?;
+            self.auth.require_admin(&input.session_token).await?;
             self.auth.list_email_history(input.user_id).await
         }
 
@@ -1005,7 +996,8 @@ pub mod vox {
             &self,
             input: auth_proto::service::ChangeEmailRequest,
         ) -> Result<AuthUser, AuthFlowError> {
-            // `change_email` validates the session, rejects an address
+            // `change_email` validates the session and that it was confirmed
+            // lately (on the account's own page), rejects an address
             // another account holds, and appends to the history trail.
             self.auth
                 .change_email(ChangeEmail {

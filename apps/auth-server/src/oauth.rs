@@ -933,6 +933,19 @@ where
                         token: token.clone(),
                     })
                     .await?;
+                // A provider that signs in is a new way in to the account.
+                if provider.can_sign_in() {
+                    match state.auth.require_confirmed(&token).await {
+                        Ok(()) => {}
+                        Err(AuthFlowError::VerificationRequired)
+                            if !headers.contains_key(header::AUTHORIZATION) =>
+                        {
+                            let here = uri.path_and_query().map_or("/account", |at| at.as_str());
+                            return Ok(Redirect::to(&auth_ui::confirm::path(here)).into_response());
+                        }
+                        Err(error) => return Err(ApiError::from(error)),
+                    }
+                }
                 Some(token)
             }
             None if headers.contains_key(header::AUTHORIZATION) => {

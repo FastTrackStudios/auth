@@ -267,10 +267,35 @@ async fn sign_up(app: &axum::Router, email: &str) -> String {
         .await
         .expect("sign up");
     assert_eq!(response.status(), StatusCode::OK);
-    body_json(response).await["token"]
+    let session = body_json(response).await["token"]
         .as_str()
         .expect("token")
-        .to_owned()
+        .to_owned();
+    confirmed(app, session).await
+}
+
+/// Confirm a session with its password (`/account/confirm`), as linking a
+/// provider asks.
+async fn confirmed(app: &axum::Router, session: String) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/account/confirm")
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {session}"),
+                )
+                .body(Body::from("password=correct-horse-battery-staple"))
+                .unwrap(),
+        )
+        .await
+        .expect("confirm");
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    session
 }
 
 /// Run the OIDC code flow for the `task` client and return an access
