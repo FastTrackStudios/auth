@@ -3,6 +3,7 @@
 //! process ([`local`]).
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -52,6 +53,7 @@ where
 pub struct VoxRouter {
     methods: HashMap<MethodId, usize>,
     handlers: Vec<Arc<dyn DynHandler>>,
+    caller: Option<IpAddr>,
 }
 
 impl VoxRouter {
@@ -72,6 +74,13 @@ impl VoxRouter {
         for method in descriptor.methods {
             self.methods.insert(method.id, idx);
         }
+        self
+    }
+
+    /// The same, for calls that all come from `address`: one connection's.
+    #[must_use]
+    pub const fn for_caller(mut self, address: Option<IpAddr>) -> Self {
+        self.caller = address;
         self
     }
 
@@ -122,7 +131,7 @@ impl Handler<DriverReplySink> for VoxRouter {
     ) {
         let method_id = call.get().method_id;
         if let Some(handler) = self.handler(method_id) {
-            handler.handle(call, reply, schemas).await;
+            crate::guesses::called_from(self.caller, handler.handle(call, reply, schemas)).await;
         } else {
             use vox::ReplySink as _;
             reply

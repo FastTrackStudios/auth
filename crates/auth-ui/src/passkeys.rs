@@ -250,7 +250,7 @@ where
         .complete_passkey_authentication(CompletePasskeyAuthentication {
             handle: body.handle,
             credential_json: body.credential.to_string(),
-            ip_address: client_ip(&headers),
+            ip_address: crate::client_ip(&headers),
             user_agent: user_agent(&headers),
         })
         .await
@@ -277,15 +277,6 @@ where
 /// A JSON error the script can put in front of a person.
 fn refuse(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
-}
-
-fn client_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 fn user_agent(headers: &HeaderMap) -> Option<String> {

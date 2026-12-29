@@ -158,7 +158,7 @@ where
             // engine mints is uppercase, so no wrong code becomes right.
             otp: form.code.trim().to_uppercase(),
             create_session: true,
-            ip_address: client_ip(&headers),
+            ip_address: crate::client_ip(&headers),
             user_agent: user_agent(&headers),
         })
         .await;
@@ -269,7 +269,7 @@ where
             email,
             token,
             callback_url: None,
-            ip_address: client_ip(&headers),
+            ip_address: crate::client_ip(&headers),
             user_agent: user_agent(&headers),
         })
         .await
@@ -381,15 +381,6 @@ fn expired(return_to: &str) -> Response {
             ExpiredView { return_to: return_to.to_owned() }
         },
     )
-}
-
-fn client_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 fn user_agent(headers: &HeaderMap) -> Option<String> {

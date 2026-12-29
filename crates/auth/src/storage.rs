@@ -249,6 +249,21 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
 
     async fn delete_verification(&self, id: uuid::Uuid) -> Result<(), AuthFlowError>;
 
+    /// The values of the verifications of `identifier` that are good at
+    /// `now`, one for each.
+    async fn list_verification_values(
+        &self,
+        identifier: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, AuthFlowError>;
+
+    /// Deletes every verification of `identifier` with this value.
+    async fn delete_verifications(
+        &self,
+        identifier: &str,
+        value_hash: &str,
+    ) -> Result<(), AuthFlowError>;
+
     /// Deletes every verification that expired at or before `now`; how
     /// many. An expired verification is refused wherever it is read, so
     /// dropping it changes no answer.

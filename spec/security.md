@@ -11,6 +11,16 @@ The library MUST keep a reviewed threat model covering sessions, cookies,
 OAuth state, token storage, passkeys, 2FA, organization permissions, API
 keys, admin impersonation, and service-to-service RPC.
 
+r[auth.security.guesses]
+Wrong passwords and wrong mailed codes MUST be limited for one account from
+one network, for one account from anywhere, and for one network at any
+account, and no more MUST be checked when they come at once. The network
+MUST be the one the server saw the call come from, never one named in the
+request. An account that does not exist MUST be answered like one that does.
+Sending a code MUST be limited by the network that asks for it first, and a
+limit reached on passwords MUST NOT keep an account from signing in by a code
+or resetting its password.
+
 r[auth.security.audit]
 The production hardening audit MUST map identified threats to concrete
 controls and evidence.

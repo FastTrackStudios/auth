@@ -1128,6 +1128,7 @@ pub mod last_login_method {
 pub mod username {
     use auth_proto::{AuthFlowError, AuthSessionBundle, AuthUser};
 
+    use crate::guesses::PASSWORDS;
     use crate::{
         ArchitectAuth, AuthStorage, CurrentSession, SignInUsername, UpdateProfile, UpdateUsername,
         crypto::verify_password, flows::last_login_method::record_last_login_method,
@@ -1150,6 +1151,7 @@ pub mod username {
             input: SignInUsername,
         ) -> Result<AuthSessionBundle, AuthFlowError> {
             let username = normalize_username(&input.username)?;
+            let guess = self.count_try(&PASSWORDS, &username).await?;
             let Some(user) = self.storage.find_user_by_username(&username).await? else {
                 return Err(AuthFlowError::InvalidCredentials);
             };
@@ -1178,6 +1180,7 @@ pub mod username {
             if !password_ok {
                 return Err(AuthFlowError::InvalidCredentials);
             }
+            self.forgive(guess).await?;
             let bundle = self
                 .issue_session_with_state(
                     user.clone(),
@@ -1437,6 +1440,7 @@ pub mod email_password {
     };
     use chrono::Utc;
 
+    use crate::guesses::{PASSWORDS, signs_in_as};
     use crate::{
         ArchitectAuth, AuthService, AuthStorage, ChangeEmail, ChangePassword,
         CompletePasswordReset, CreateEmailPasswordUser, DeleteUser, ListAccounts, ListSessions,
@@ -1600,6 +1604,7 @@ pub mod email_password {
                 return Err(AuthFlowError::PermissionDenied);
             }
             let canonical_email = normalize_email(email)?;
+            let guess = self.count_try(&PASSWORDS, &canonical_email).await?;
             let Some(user) = self.storage.find_user_by_email(&canonical_email).await? else {
                 return Err(AuthFlowError::InvalidCredentials);
             };
@@ -1626,6 +1631,7 @@ pub mod email_password {
             if !password_ok {
                 return Err(AuthFlowError::InvalidCredentials);
             }
+            self.forgive(guess).await?;
             Ok(user)
         }
 
@@ -1787,11 +1793,15 @@ pub mod email_password {
             let Some(existing_hash) = account.password_hash else {
                 return Err(AuthFlowError::InvalidCredentials);
             };
+            let guess = self
+                .count_try(&PASSWORDS, &signs_in_as(&bundle.user))
+                .await?;
             let current_ok = verify_password(&input.current_password, &existing_hash)
                 .map_err(|_| AuthFlowError::InvalidCredentials)?;
             if !current_ok {
                 return Err(AuthFlowError::InvalidCredentials);
             }
+            self.forgive(guess).await?;
 
             let new_hash = hash_password(&input.new_password)
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
@@ -3146,6 +3156,31 @@ pub mod email_password {
                     .expect("lock memory storage")
                     .verifications
                     .remove(&id);
+                Ok(())
+            }
+
+            async fn list_verification_values(
+                &self,
+                identifier: &str,
+                now: chrono::DateTime<Utc>,
+            ) -> Result<Vec<String>, AuthFlowError> {
+                let inner = self.inner.lock().expect("lock memory storage");
+                let good = inner
+                    .verifications
+                    .values()
+                    .filter(|one| one.identifier == identifier && one.expires_at > now);
+                Ok(good.map(|one| one.value_hash.clone()).collect())
+            }
+
+            async fn delete_verifications(
+                &self,
+                identifier: &str,
+                value_hash: &str,
+            ) -> Result<(), AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                inner
+                    .verifications
+                    .retain(|_, one| one.identifier != identifier || one.value_hash != value_hash);
                 Ok(())
             }
 
@@ -13104,6 +13139,7 @@ pub mod email_otp {
     use chrono::Utc;
 
     use super::email_password::normalize_email;
+    use crate::guesses::{CODES, SENT_CODES};
     use crate::{
         ArchitectAuth, AuthStorage, EmailOtpVerification, SendEmailOtp, VerificationToken,
         VerifyEmailOtp,
@@ -13136,6 +13172,8 @@ pub mod email_otp {
             {
                 return Err(AuthFlowError::PermissionDenied);
             }
+            self.count_try(&SENT_CODES, &canonical_email).await?;
+            self.start_again(&CODES, &canonical_email).await?;
             let otp = generate_otp()?;
             self.storage
                 .create_verification(AuthVerificationCreate {
@@ -13159,6 +13197,7 @@ pub mod email_otp {
         ) -> Result<EmailOtpVerification, AuthFlowError> {
             let canonical_email = normalize_email(&input.email)?;
             let identifier = email_otp_identifier(&canonical_email);
+            let guess = self.count_try(&CODES, &canonical_email).await?;
             let value_hash = hash_token(&self.config.secret, &input.otp);
             let verification = self
                 .storage
@@ -13191,6 +13230,7 @@ pub mod email_otp {
                     .await?
             };
             self.storage.delete_verification(verification.id).await?;
+            self.forgive(guess).await?;
 
             if input.create_session {
                 let second_factor_pending = user.two_factor_enabled;
@@ -13245,6 +13285,7 @@ pub mod phone_number {
     use chrono::Utc;
     use serde_json::{Value, json};
 
+    use crate::guesses::{CODES, SENT_CODES};
     use crate::{
         ArchitectAuth, AuthStorage, CurrentSession, PhoneNumberVerification, SendPhoneNumberOtp,
         UpdatePhoneNumber, VerificationToken, VerifyPhoneNumberOtp,
@@ -13268,6 +13309,8 @@ pub mod phone_number {
             input: SendPhoneNumberOtp,
         ) -> Result<VerificationToken, AuthFlowError> {
             let phone_number = normalize_phone_number(&input.phone_number)?;
+            self.count_try(&SENT_CODES, &phone_number).await?;
+            self.start_again(&CODES, &phone_number).await?;
             self.deliver_phone_otp(&phone_number).await?;
             let otp = generate_phone_otp()?;
             self.storage
@@ -13292,6 +13335,7 @@ pub mod phone_number {
         ) -> Result<PhoneNumberVerification, AuthFlowError> {
             let phone_number = normalize_phone_number(&input.phone_number)?;
             let identifier = phone_identifier(&phone_number);
+            let guess = self.count_try(&CODES, &phone_number).await?;
             let value_hash = hash_token(&self.config.secret, &input.otp);
             let verification = self
                 .storage
@@ -13302,6 +13346,7 @@ pub mod phone_number {
                 return Err(AuthFlowError::InvalidCredentials);
             }
             self.storage.delete_verification(verification.id).await?;
+            self.forgive(guess).await?;
 
             let user = if let Some(user) = self.find_user_by_phone_number(&phone_number).await? {
                 set_user_phone_number(self, user, &phone_number, true).await?

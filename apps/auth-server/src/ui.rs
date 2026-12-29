@@ -41,7 +41,7 @@ use axum::{
 };
 use dioxus::prelude::*;
 
-use crate::oauth::{HttpState, LinkedAccountView, UnlinkError, client_ip, user_agent};
+use crate::oauth::{HttpState, LinkedAccountView, UnlinkError, user_agent};
 use crate::social::Provider;
 
 /// Where to send a browser that has just signed in, when the request
@@ -599,7 +599,7 @@ where
             .sign_in_email_password(SignInEmailPassword {
                 email: identifier.to_owned(),
                 password: form.password,
-                ip_address: client_ip(&headers),
+                ip_address: auth_ui::client_ip(&headers),
                 user_agent: user_agent(&headers),
             })
             .await
@@ -609,7 +609,7 @@ where
             .sign_in_username(architect_auth::SignInUsername {
                 username: identifier.to_owned(),
                 password: form.password,
-                ip_address: client_ip(&headers),
+                ip_address: auth_ui::client_ip(&headers),
                 user_agent: user_agent(&headers),
             })
             .await
@@ -617,6 +617,13 @@ where
 
     match result {
         Ok(bundle) => signed_in(&state.cookie, &headers, &bundle, &return_to),
+        // Said of an account that isn't there as well, and before the
+        // password is looked at.
+        Err(_) if !state.auth.may_try_password(identifier).await => rejected(
+            Screen::SignIn,
+            &return_to,
+            "Too many wrong tries. Wait fifteen minutes, or have a code or a reset link sent to you.",
+        ),
         // Deliberately not distinguishing "no such account" from "wrong
         // password": the difference is an account-enumeration oracle,
         // and a person who mistyped either one does the same thing next.
@@ -658,7 +665,7 @@ where
             username: None,
             image: None,
             metadata_json: None,
-            ip_address: client_ip(&headers),
+            ip_address: auth_ui::client_ip(&headers),
             user_agent: user_agent(&headers),
         })
         .await;
