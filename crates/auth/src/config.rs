@@ -231,7 +231,7 @@ impl<S> ArchitectAuthBuilder<S> {
             oauth_signup_enabled: false,
             oauth_token_storage_enabled: false,
             passkey_rp_id: None,
-            passkey_allowed_origins: vec!["http://localhost:3000".into()],
+            passkey_allowed_origins: Vec::new(),
             passkey_rp_name: None,
             captcha: CaptchaConfig {
                 provider: CaptchaProvider::Disabled,
@@ -373,6 +373,8 @@ impl<S> ArchitectAuthBuilder<S> {
         self
     }
 
+    /// Where a browser may use passkeys from; each call adds one. The base
+    /// URL when there is none.
     #[must_use]
     pub fn passkey_allowed_origin(mut self, origin: impl Into<String>) -> Self {
         self.passkey_allowed_origins.push(origin.into());
@@ -612,6 +614,10 @@ impl<S> ArchitectAuthBuilder<S> {
         let oauth_proxy_production_url = self
             .oauth_proxy_production_url
             .unwrap_or_else(|| base_url.clone());
+        let mut passkey_allowed_origins = self.passkey_allowed_origins;
+        if passkey_allowed_origins.is_empty() {
+            passkey_allowed_origins.push(base_url.clone());
+        }
         let mut oauth_proxy_allowed_redirect_origins = self.oauth_proxy_allowed_redirect_origins;
         if oauth_proxy_allowed_redirect_origins.is_empty() {
             oauth_proxy_allowed_redirect_origins.push(oauth_proxy_current_url.clone());
@@ -627,7 +633,7 @@ impl<S> ArchitectAuthBuilder<S> {
                 oauth_signup_enabled: self.oauth_signup_enabled,
                 oauth_token_storage_enabled: self.oauth_token_storage_enabled,
                 passkey_rp_id: self.passkey_rp_id.unwrap_or_else(|| "localhost".into()),
-                passkey_allowed_origins: self.passkey_allowed_origins,
+                passkey_allowed_origins,
                 passkey_rp_name: self.passkey_rp_name,
                 captcha: self.captcha,
                 sms: self.sms,
