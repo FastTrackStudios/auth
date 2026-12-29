@@ -16,11 +16,11 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use architect_auth::CurrentSession;
 use architect_auth::db::{AuthSeaOrmStorage, Migrator};
 use architect_auth::proto::service::{EmailHistoryRequest, MigrateUserEmailRequest};
 use architect_auth::proto::{AuthFlowError, AuthService};
 use architect_auth::transport::vox::AuthVoxService;
+use architect_auth::{AuthenticateApiKey, CurrentSession, NewApiKey, RequestPasswordReset};
 use auth_server::config::SocialProviderConfig;
 use auth_server::oauth::SocialState;
 use auth_server::social::HttpProviderClient;
@@ -486,4 +486,47 @@ async fn a_provider_nobody_signs_in_with_is_linked_as_before() {
     let link = "/auth/social/tone3000/start?mode=link&return_to=%2Faccount";
     let page = server.page(Request::get(link), &session, "").await;
     assert!(page.location.starts_with("https://"), "{}", page.location);
+}
+
+// r[verify auth.apikey.local-trusted]
+// r[verify auth.password.reset-leaves]
+#[tokio::test]
+async fn a_reset_leaves_api_keys_and_says_so_when_there_are_any() {
+    let server = server().await;
+    let reset = async |email: &str| {
+        let request = RequestPasswordReset {
+            email: email.to_owned(),
+        };
+        let token = server.auth.request_password_reset(request).await;
+        let token = token.unwrap().token;
+        let form = format!("email={email}&token={token}&password=another+battery+staple");
+        let request = Request::post("/reset-password")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap();
+        let answer = server.app.clone().oneshot(request).await.unwrap();
+        let page = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let page = String::from_utf8(page.unwrap().to_vec()).unwrap();
+        assert!(page.contains("Password changed"), "{page}");
+        page.contains("Your API keys still work.")
+    };
+    let (_, without) = server.sign_up("none@example.test").await;
+    assert!(!reset("none@example.test").await);
+
+    // A program with the engine in it makes a key with no session; a person
+    // needs one that is confirmed (`ALL_WAYS`).
+    let key = NewApiKey {
+        name: Some("a bot's".into()),
+        ..NewApiKey::default()
+    };
+    let made = server.auth.create_api_key_local_trusted(without, key);
+    let made = made.await.unwrap();
+    assert!(reset("none@example.test").await);
+    let used = AuthenticateApiKey { key: made.key };
+    let used = server.auth.authenticate_api_key(used).await.unwrap();
+    assert_eq!(used.user.id, without);
+    let nobody = server
+        .auth
+        .create_api_key_local_trusted(uuid::Uuid::new_v4(), NewApiKey::default());
+    assert_eq!(nobody.await.err(), Some(AuthFlowError::InvalidCredentials));
 }

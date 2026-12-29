@@ -57,7 +57,7 @@ pub use commands::{
     ListDeviceSessions, ListInvitations, ListInviteLinks, ListMembers, ListMyInvitations,
     ListOrganizationRoles, ListOrganizations, ListPasskeys, ListSessions, ListTeamMembers,
     ListTeams, ListUserSessions, ListUsers, ListUsersResult, MagicLinkToken, MagicLinkVerification,
-    McpAuthorization, MigrateUserEmail, OAuthAccessToken, OAuthProviderDescriptor,
+    McpAuthorization, MigrateUserEmail, NewApiKey, OAuthAccessToken, OAuthProviderDescriptor,
     OAuthProxyAuthorization, OAuthProxyForwarding, OAuthProxyMetadata, OAuthProxyProfile,
     OidcAuthorization, OidcClientRegistration, OidcDiscovery, OidcTokenResponse, OidcUserInfo,
     OneTapCallback, OneTapVerification, OneTimeToken, OneTimeTokenVerification, OrganizationBundle,
