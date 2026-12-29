@@ -615,6 +615,18 @@ impl Server {
         bundle.unwrap().user.email_verified
     }
 
+    /// Prove the account's address with the code its profile page sends.
+    async fn prove(&self, session: &str, email: &str) {
+        self.post("/account/email/code", session, "").await;
+        let code = format!("code={}", self.mailed(email));
+        self.post("/account/email/confirm", session, &code).await;
+        assert!(self.proven(session).await);
+    }
+
+    async fn get(&self, path: &str, session: &str) -> Page {
+        self.page(Request::get(path), session, "").await
+    }
+
     async fn sign_in(&self, email: &str) -> String {
         let input = json!({"input": {"email": email, "password": PASSWORD}});
         let (status, answer) = self.json("/auth/sign-in/email", None, input).await;
@@ -1017,6 +1029,70 @@ async fn an_invitation_by_address_is_for_a_proven_one() {
         joined.location
     );
     assert_eq!(server.has(&session).await[2], 1);
+}
+
+/// Declined on the organizations page, where there is no link in hand.
+// r[verify auth.org.invite-address]
+// r[verify auth.org.invite-status]
+#[tokio::test]
+async fn an_invitation_declined_on_the_page_is_gone() {
+    let server = server().await;
+    let (owner, _) = server.sign_up("owner@example.test").await;
+    let (id, token) = invite(&server, &owner, "invited@example.test").await;
+    let decline = format!("/invite/{id}/reject");
+
+    // Only the one it was sent to, and only once the address is proven.
+    let (session, _) = server.sign_up("invited@example.test").await;
+    let refused = server.post(&decline, &session, "").await;
+    let profile = "/account/profile?return_to=%2Forgs";
+    assert!(
+        refused.location.starts_with(profile),
+        "{}",
+        refused.location
+    );
+    let (other, _) = server.sign_up("other@example.test").await;
+    server.prove(&other, "other@example.test").await;
+    let refused = server.post(&decline, &other, "").await;
+    assert!(
+        refused.location.starts_with("/orgs?error="),
+        "{}",
+        refused.location
+    );
+    server.prove(&session, "invited@example.test").await;
+    let accept = format!("/invite/{id}/accept");
+    assert!(server.get("/orgs", &session).await.body.contains(&accept));
+
+    let declined = server.post(&decline, &session, "").await;
+    assert!(
+        declined.location.starts_with("/orgs?ok="),
+        "{}",
+        declined.location
+    );
+    assert!(!server.get("/orgs", &session).await.body.contains(&accept));
+    let link = format!("token={token}");
+    for late in ["", link.as_str()] {
+        let joined = server.post(&accept, &session, late).await;
+        assert!(joined.location.contains("error="), "{}", joined.location);
+        let again = server.post(&decline, &session, late).await;
+        assert!(again.location.contains("error="), "{}", again.location);
+    }
+    assert_eq!(server.has(&session).await[2], 0);
+}
+
+/// The link declines too, and a wrong one says so.
+// r[verify auth.org.invite-token]
+#[tokio::test]
+async fn an_invitations_link_declines_it_and_a_wrong_one_does_not() {
+    let server = server().await;
+    let (owner, _) = server.sign_up("owner@example.test").await;
+    let (id, token) = invite(&server, &owner, "invited@example.test").await;
+    let decline = format!("/invite/{id}/reject");
+    let wrong = server.post(&decline, "", "token=wrong").await;
+    assert!(wrong.location.contains("error="), "{}", wrong.location);
+    let declined = server.post(&decline, "", &format!("token={token}")).await;
+    assert!(declined.body.contains("Invitation declined"));
+    let again = server.post(&decline, "", &format!("token={token}")).await;
+    assert!(again.location.contains("error="), "{}", again.location);
 }
 
 /// Whoever made the invitation has seen its link too: it lets its holder in,

@@ -1172,6 +1172,13 @@ pub struct ClaimInvitation {
     pub invitation_id: Uuid,
 }
 
+/// Decline an invitation addressed to you, proven as [`ClaimInvitation`] is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclineInvitation {
+    pub session_token: String,
+    pub invitation_id: Uuid,
+}
+
 /// Let another account act wherever the caller can, up to `max_role`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkAgent {

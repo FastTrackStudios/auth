@@ -17563,14 +17563,14 @@ pub mod organizations {
     use crate::{
         AcceptInvitation, AddTeamMember, ArchitectAuth, AuthStorage, AuthorizeOrganizationAction,
         CancelInvitation, ClaimInvitation, CreateInvitation, CreateInviteLink, CreateOrganization,
-        CreateOrganizationRole, CreateTeam, DeleteOrganization, DeleteOrganizationRole, DeleteTeam,
-        GetOrganization, InvitationPreview, InvitationToken, InviteLinkPreview, InviteLinkToken,
-        LeaveOrganization, LinkAgent, LinkedAgent, ListAgents, ListInvitations, ListInviteLinks,
-        ListMembers, ListMyInvitations, ListOrganizationRoles, ListOrganizations, ListTeamMembers,
-        ListTeams, OrganizationBundle, OrganizationMember, PreviewInvitation, PreviewInviteLink,
-        RedeemInviteLink, RejectInvitation, RemoveMember, RemoveTeamMember,
-        RequireOrganizationRole, RevokeInviteLink, SetActiveOrganization, SetMemberRole,
-        UnlinkAgent, UpdateOrganization, UpdateOrganizationRole, UpdateTeam,
+        CreateOrganizationRole, CreateTeam, DeclineInvitation, DeleteOrganization,
+        DeleteOrganizationRole, DeleteTeam, GetOrganization, InvitationPreview, InvitationToken,
+        InviteLinkPreview, InviteLinkToken, LeaveOrganization, LinkAgent, LinkedAgent, ListAgents,
+        ListInvitations, ListInviteLinks, ListMembers, ListMyInvitations, ListOrganizationRoles,
+        ListOrganizations, ListTeamMembers, ListTeams, OrganizationBundle, OrganizationMember,
+        PreviewInvitation, PreviewInviteLink, RedeemInviteLink, RejectInvitation, RemoveMember,
+        RemoveTeamMember, RequireOrganizationRole, RevokeInviteLink, SetActiveOrganization,
+        SetMemberRole, UnlinkAgent, UpdateOrganization, UpdateOrganizationRole, UpdateTeam,
         commands::CurrentSession,
         crypto::{generate_token, hash_token},
     };
@@ -18224,12 +18224,67 @@ pub mod organizations {
         /// The invitation is marked accepted, so the token it belongs to
         /// cannot be redeemed through the other path either.
         pub async fn claim_invitation(&self, input: ClaimInvitation) -> Result<(), AuthFlowError> {
+            let (caller, invitation) = self
+                .invitation_for_caller(&input.session_token, input.invitation_id)
+                .await?;
+            if self
+                .storage
+                .find_member(invitation.organization_id, caller.id)
+                .await?
+                .is_some()
+            {
+                return Err(AuthFlowError::InvalidInput(
+                    "organization member already exists".into(),
+                ));
+            }
+            self.storage
+                .create_member(AuthMemberCreate {
+                    organization_id: invitation.organization_id,
+                    user_id: caller.id,
+                    role: invitation.role,
+                })
+                .await?;
+            self.storage
+                .update_invitation_status(
+                    invitation.id,
+                    auth_proto::InvitationStatus::Accepted.as_str().into(),
+                )
+                .await
+        }
+
+        /// Decline an invitation by being the person it names.
+        ///
+        /// The other half of [`Self::claim_invitation`], and proven the same
+        /// way: the account page lists the invitation without its link.
+        // r[impl auth.org.invite-address]
+        // r[impl auth.org.invite-status]
+        pub async fn decline_invitation(
+            &self,
+            input: DeclineInvitation,
+        ) -> Result<(), AuthFlowError> {
+            let (_, invitation) = self
+                .invitation_for_caller(&input.session_token, input.invitation_id)
+                .await?;
+            self.storage
+                .update_invitation_status(
+                    invitation.id,
+                    auth_proto::InvitationStatus::Rejected.as_str().into(),
+                )
+                .await
+        }
+
+        /// The caller, and the open invitation sent to their proven address.
+        async fn invitation_for_caller(
+            &self,
+            session_token: &str,
+            invitation_id: uuid::Uuid,
+        ) -> Result<(auth_proto::AuthUser, auth_proto::AuthInvitation), AuthFlowError> {
             // A session, or a first-party app's access token: the
             // caller's own address is the entitlement either way.
-            let caller = self.organization_caller(&input.session_token).await?;
+            let caller = self.organization_caller(session_token).await?;
             let invitation = self
                 .storage
-                .find_invitation_by_id(input.invitation_id)
+                .find_invitation_by_id(invitation_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
             if invitation.status != auth_proto::InvitationStatus::Pending.as_str() {
@@ -18255,29 +18310,7 @@ pub mod organizations {
             if !caller.email_verified {
                 return Err(AuthFlowError::VerificationRequired);
             }
-            if self
-                .storage
-                .find_member(invitation.organization_id, caller.id)
-                .await?
-                .is_some()
-            {
-                return Err(AuthFlowError::InvalidInput(
-                    "organization member already exists".into(),
-                ));
-            }
-            self.storage
-                .create_member(AuthMemberCreate {
-                    organization_id: invitation.organization_id,
-                    user_id: caller.id,
-                    role: invitation.role,
-                })
-                .await?;
-            self.storage
-                .update_invitation_status(
-                    invitation.id,
-                    auth_proto::InvitationStatus::Accepted.as_str().into(),
-                )
-                .await
+            Ok((caller, invitation))
         }
 
         /// Mint a shareable link into this organization.

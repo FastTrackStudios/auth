@@ -142,4 +142,25 @@ test.describe("invitations by address", () => {
     await expect(theirs.getByRole("button", { name: "Accept" })).toBeHidden();
     await theirs.context().close();
   });
+
+  test("one that is declined is gone", async ({ signedIn: page, browser }) => {
+    const theirs = await (await browser.newContext()).newPage();
+    const email = await signUpFresh(theirs);
+    await theirs.goto("/account/profile");
+    await theirs.getByRole("button", { name: "Send a code" }).click();
+    await theirs.getByLabel("Code", { exact: true }).fill(await mailedCode(email));
+    await theirs.getByRole("button", { name: "Confirm address" }).click();
+    await page.goto("/orgs");
+    await sheet(page).getByRole("link", { name: new RegExp(ORGS.acme) }).click();
+    await page.getByLabel("Email").fill(email);
+    await page.getByRole("button", { name: "Create invitation" }).click();
+    await expect(page.getByLabel("Invite URL")).toHaveValue(/^\/invite\//);
+
+    await theirs.goto("/orgs");
+    await theirs.getByRole("button", { name: "Decline" }).click();
+    await expect(theirs.getByRole("status")).toContainText("Invitation declined");
+    await theirs.goto("/orgs");
+    await expect(sheet(theirs)).not.toContainText(ORGS.acme);
+    await theirs.context().close();
+  });
 });
