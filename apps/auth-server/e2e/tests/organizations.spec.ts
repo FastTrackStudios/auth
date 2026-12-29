@@ -1,4 +1,4 @@
-import { ORGS, PASSWORD, PEOPLE, expect, sheet, signIn, test } from "./fixtures";
+import { ORGS, PASSWORD, PEOPLE, expect, mailedCode, sheet, signIn, signUpFresh, test } from "./fixtures";
 
 test.describe("organizations", () => {
   test("an owner sees their organizations and can open one", async ({ signedIn: page }) => {
@@ -114,5 +114,32 @@ test.describe("invite links", () => {
   test("a nonsense token is a dead end, not an error page", async ({ page }) => {
     await page.goto("/join?token=definitely-not-a-real-token");
     await expect(page.getByRole("heading", { name: /not usable/i })).toBeVisible();
+  });
+});
+
+test.describe("invitations by address", () => {
+  test("they wait until the address is confirmed, and then are one click", async ({ signedIn: page, browser }) => {
+    const theirs = await (await browser.newContext()).newPage();
+    const email = await signUpFresh(theirs);
+    await page.goto("/orgs");
+    await sheet(page).getByRole("link", { name: new RegExp(ORGS.acme) }).click();
+    await page.getByLabel("Email").fill(email);
+    await page.getByRole("button", { name: "Create invitation" }).click();
+    await expect(page.getByLabel("Invite URL")).toHaveValue(/^\/invite\//);
+
+    await theirs.goto("/orgs");
+    await expect(sheet(theirs)).not.toContainText(ORGS.acme);
+    await sheet(theirs).getByRole("link", { name: "Confirm your address" }).click();
+    await theirs.getByRole("button", { name: "Send a code" }).click();
+    await theirs.getByLabel("Code", { exact: true }).fill(await mailedCode(email));
+    await theirs.getByRole("button", { name: "Confirm address" }).click();
+
+    // Back where they came from, with the invitation there.
+    await expect(theirs).toHaveURL(/\/orgs\?/);
+    await expect(sheet(theirs)).toContainText(ORGS.acme);
+    await theirs.getByRole("button", { name: "Accept" }).click();
+    await expect(sheet(theirs)).toContainText(ORGS.acme);
+    await expect(theirs.getByRole("button", { name: "Accept" })).toBeHidden();
+    await theirs.context().close();
   });
 });

@@ -24,8 +24,13 @@ Expired, unknown, or already-consumed phone verification codes MUST NOT
 verify a phone number.
 
 r[auth.phone.duplicate]
-Updating a phone number MUST reject numbers already owned by another
+Updating a phone number MUST reject numbers already proven for another
 user.
+
+r[auth.phone.proven]
+A number MUST find an account only once it was proven for that account, and
+MUST be proven for one account at most. An account that only says it has a
+number neither signs in with it nor keeps others from proving it.
 
 r[auth.phone.update]
 An authenticated user MUST be able to update their phone number; the new

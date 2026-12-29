@@ -21,8 +21,10 @@ use architect_auth::proto::service::{EmailHistoryRequest, MigrateUserEmailReques
 use architect_auth::proto::{AuthFlowError, AuthService};
 use architect_auth::transport::vox::AuthVoxService;
 use architect_auth::{
-    AuthenticateApiKey, CreateOrganization, CurrentSession, LinkOAuthAccount, ListAccounts,
-    ListAgents, ListOrganizations, NewApiKey, RequestEmailVerification, RequestPasswordReset,
+    AuthenticateApiKey, ClaimInvitation, CreateInvitation, CreateOrganization, CurrentSession,
+    LinkOAuthAccount, ListAccounts, ListAgents, ListMyInvitations, ListOrganizations, NewApiKey,
+    RequestEmailVerification, RequestPasswordReset, SendPhoneNumberOtp, UpdatePhoneNumber,
+    VerifyPhoneNumberOtp,
 };
 use auth_server::config::SocialProviderConfig;
 use auth_server::oauth::SocialState;
@@ -119,7 +121,7 @@ async fn server() -> Server {
             allowed_return_origins: Vec::new(),
         }),
         Some(Arc::new(mail.clone())),
-        None,
+        Some(auth_ui::mailer::log_only_sms()),
     );
     Server {
         app,
@@ -695,4 +697,178 @@ async fn a_link_confirms_the_address_it_was_mailed_to_and_no_other() {
     let last = link().await;
     open(&last).await;
     assert!(server.proven(&session).await, "its own link");
+}
+
+/// An organization of `owner`'s, and an invitation to it for `email`: its id
+/// and its link's token.
+async fn invite(server: &Server, owner: &str, email: &str) -> (uuid::Uuid, String) {
+    let made = server.auth.create_organization(CreateOrganization {
+        session_token: owner.to_owned(),
+        name: "Band".into(),
+        slug: format!("band-{}", uuid::Uuid::new_v4().simple()),
+        logo: None,
+        metadata_json: None,
+    });
+    let organization_id = made.await.unwrap().organization.id;
+    let invited = server.auth.create_invitation(CreateInvitation {
+        session_token: owner.to_owned(),
+        organization_id,
+        email: email.to_owned(),
+        role: "member".into(),
+        expires_at: architect_auth::expiry::in_days(1),
+    });
+    let invited = invited.await.unwrap();
+    (invited.invitation.id, invited.token)
+}
+
+// r[verify auth.org.invite-address]
+#[tokio::test]
+async fn an_invitation_by_address_is_for_a_proven_one() {
+    let server = server().await;
+    let (owner, _) = server.sign_up("owner@example.test").await;
+    let (id, _) = invite(&server, &owner, "invited@example.test").await;
+    // Whoever types an address first may not be the one whose it is.
+    let (session, _) = server.sign_up("invited@example.test").await;
+    let list = async || {
+        let session_token = session.clone();
+        let mine = server
+            .auth
+            .list_my_invitations(ListMyInvitations { session_token });
+        mine.await.map(|mine| mine.len())
+    };
+    let claim = async || {
+        let session_token = session.clone();
+        let claimed = server.auth.claim_invitation(ClaimInvitation {
+            session_token,
+            invitation_id: id,
+        });
+        claimed.await
+    };
+    assert_eq!(list().await, Err(AuthFlowError::VerificationRequired));
+    assert_eq!(claim().await, Err(AuthFlowError::VerificationRequired));
+
+    // The page asks for it, and what is confirmed leads back.
+    let accept = format!("/invite/{id}/accept");
+    let refused = server.post(&accept, &session, "").await;
+    let profile = "/account/profile?return_to=%2Forgs";
+    assert!(
+        refused.location.starts_with(profile),
+        "{}",
+        refused.location
+    );
+    let back = "return_to=%2Forgs";
+    let sent = server.post("/account/email/code", &session, back).await;
+    assert!(sent.location.starts_with(profile), "{}", sent.location);
+    let code = server.mailed("invited@example.test");
+    let body = format!("code={code}&{back}");
+    let done = server.post("/account/email/confirm", &session, &body).await;
+    assert!(done.location.starts_with("/orgs?ok="), "{}", done.location);
+
+    assert_eq!(list().await, Ok(1));
+    let joined = server.post(&accept, &session, "").await;
+    assert!(
+        joined.location.starts_with("/orgs?ok="),
+        "{}",
+        joined.location
+    );
+    assert_eq!(server.has(&session).await[2], 1);
+}
+
+/// Whoever made the invitation has seen its link too: it lets its holder in,
+/// and says nothing of whose the address is.
+// r[verify auth.org.invite-address]
+#[tokio::test]
+async fn an_invitations_link_lets_in_without_asking_and_proves_no_address() {
+    let server = server().await;
+    let (owner, _) = server.sign_up("owner@example.test").await;
+    let (id, token) = invite(&server, &owner, "invited@example.test").await;
+    let (session, _) = server.sign_up("invited@example.test").await;
+    let accept = format!("/invite/{id}/accept");
+    let joined = server
+        .post(&accept, &session, &format!("token={token}"))
+        .await;
+    assert!(
+        joined.location.starts_with("/orgs?ok="),
+        "{}",
+        joined.location
+    );
+    assert!(!server.proven(&session).await);
+}
+
+// r[verify auth.phone.proven]
+#[tokio::test]
+async fn only_a_proven_number_finds_an_account_and_it_finds_one() {
+    let server = server().await;
+    let number = "+15550100000";
+    let claim = async |session: &str| {
+        server
+            .confirm(session, &format!("password={PASSWORD}"))
+            .await;
+        let claimed = server.auth.update_phone_number(UpdatePhoneNumber {
+            session_token: session.to_owned(),
+            phone_number: number.into(),
+        });
+        claimed.await
+    };
+    let text = async || {
+        let phone_number = number.to_owned();
+        let sent = server
+            .auth
+            .send_phone_number_otp(SendPhoneNumberOtp { phone_number });
+        sent.await.unwrap().token
+    };
+    let sign_in = async || {
+        let signed_in = server.auth.verify_phone_number_otp(VerifyPhoneNumberOtp {
+            phone_number: number.into(),
+            otp: text().await,
+            create_session: true,
+            ip_address: None,
+            user_agent: None,
+        });
+        signed_in.await.unwrap().user.id
+    };
+    let (theirs, their_id) = server.sign_up("somebody@example.test").await;
+    let (mine, my_id) = server.sign_up("me@example.test").await;
+    claim(&theirs).await.unwrap();
+    // Said of an account, not proven: it keeps nobody else from proving it.
+    claim(&mine).await.unwrap();
+    let body = format!("phone_number=%2B15550100000&code={}", text().await);
+    let page = server.post("/account/phone/verify", &mine, &body).await;
+    assert!(page.location.contains("ok="), "{}", page.location);
+
+    assert_eq!(sign_in().await, my_id);
+    // Nor does another account get it after that, by code or without.
+    assert!(claim(&theirs).await.is_err());
+    let body = format!("phone_number=%2B15550100000&code={}", text().await);
+    let page = server.post("/account/phone/verify", &theirs, &body).await;
+    assert!(page.location.contains("error="), "{}", page.location);
+    assert_eq!(sign_in().await, my_id);
+    assert_ne!(my_id, their_id);
+}
+
+// r[verify auth.phone.proven]
+#[tokio::test]
+async fn a_text_signs_nobody_in_to_an_account_that_only_says_it_has_the_number() {
+    let server = server().await;
+    let phone_number = "+15550100001".to_owned();
+    let (theirs, their_id) = server.sign_up("somebody@example.test").await;
+    server
+        .confirm(&theirs, &format!("password={PASSWORD}"))
+        .await;
+    let claimed = server.auth.update_phone_number(UpdatePhoneNumber {
+        session_token: theirs,
+        phone_number: phone_number.clone(),
+    });
+    claimed.await.unwrap();
+    let sent = server.auth.send_phone_number_otp(SendPhoneNumberOtp {
+        phone_number: phone_number.clone(),
+    });
+    let signed_in = server.auth.verify_phone_number_otp(VerifyPhoneNumberOtp {
+        phone_number,
+        otp: sent.await.unwrap().token,
+        create_session: true,
+        ip_address: None,
+        user_agent: None,
+    });
+    assert_ne!(signed_in.await.unwrap().user.id, their_id);
 }

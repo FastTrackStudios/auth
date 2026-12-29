@@ -105,6 +105,11 @@ pub struct ServerConfig {
     /// dev stack's own (`<state>/auth/auth.db` beside its `fill.json`).
     #[config(env = "AUTH_DEV_AUTO_SIGN_IN")]
     pub dev_auto_sign_in: Option<String>,
+    /// Write the code a phone would get to the log, number and all, so the
+    /// phone page can be tried without a way to send texts.
+    /// `AUTH_DEV_LOG_TEXTS=1`. Unset, the page says texts can't be sent.
+    #[config(default = false)]
+    pub dev_log_texts: bool,
     /// Outgoing mail. Without `AUTH_SMTP_HOST` the mailer only logs, and
     /// every flow that has to reach a person — verification, password
     /// reset — completes as far as minting a token and no further.
@@ -445,6 +450,7 @@ impl ServerConfig {
             import_snapshot: None,
             dev_seed: false,
             dev_auto_sign_in: None,
+            dev_log_texts: false,
             social: SocialConfig::disabled(),
             mail: crate::mail::MailConfig {
                 host: None,

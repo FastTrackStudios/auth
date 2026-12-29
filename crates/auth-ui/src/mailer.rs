@@ -80,7 +80,8 @@ pub trait SmsSender: Send + Sync + 'static {
     async fn send_login_code(&self, to: &str, code: &str);
 }
 
-/// The default: logs instead of sending.
+/// Writes the code to the log instead of sending it: for a server on
+/// somebody's own machine, and only when it is asked for.
 pub struct LogOnlySms;
 
 #[async_trait]
@@ -90,12 +91,12 @@ impl SmsSender for LogOnlySms {
             target: "auth_ui::sms",
             %to,
             %code,
-            "no SMS sender is configured — the code is only in this log"
+            "texts go to this log and to no phone"
         );
     }
 }
 
-/// The default sender, for a `UiState` that was not given one.
+/// [`LogOnlySms`], as a `UiState` takes it.
 #[must_use]
 pub fn log_only_sms() -> Arc<dyn SmsSender> {
     Arc::new(LogOnlySms)

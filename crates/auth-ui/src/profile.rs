@@ -18,10 +18,25 @@ use axum::response::{IntoResponse as _, Response};
 use dioxus::prelude::*;
 
 use crate::UiState;
-use crate::page::{Flash, flash_to, sign_in_first, token_of};
+use crate::page::{Flash, flash_to, safe_path, sign_in_first, token_of};
 use crate::settings::Nav;
 
 const PATH: &str = "/account/profile";
+
+/// This page, to confirm the address on, and back to `return_to` after that.
+pub(crate) fn path(return_to: &str) -> String {
+    if return_to == "/" {
+        return PATH.to_owned();
+    }
+    let return_to = architect_auth::percent::encode_component(return_to);
+    format!("{PATH}?return_to={return_to}")
+}
+
+/// `path`, with the field for the mailed code open.
+fn code_asked(path: &str) -> String {
+    let separator = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{separator}sent=1")
+}
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct PageQuery {
@@ -29,6 +44,12 @@ pub struct PageQuery {
     pub ok: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Where confirming the address leads: what asked for it.
+    #[serde(default)]
+    pub return_to: Option<String>,
+    /// A code was mailed: ask for it.
+    #[serde(default)]
+    pub sent: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -48,7 +69,10 @@ pub struct EmailForm {
 
 #[derive(Debug, serde::Deserialize)]
 pub struct CodeForm {
+    #[serde(default)]
     pub code: String,
+    #[serde(default)]
+    pub return_to: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -88,6 +112,8 @@ where
                 image: user.image.clone().unwrap_or_default(),
                 email: user.email.clone().unwrap_or_default(),
                 email_verified: user.email_verified,
+                return_to: safe_path(q.return_to.as_deref()),
+                sent: q.sent.is_some(),
                 flash: Flash::from_query(q.ok.as_deref(), q.error.as_deref()),
             }
         },
@@ -168,18 +194,27 @@ where
 }
 
 /// `POST /account/email/code`: mail a code to the address it is about.
-pub async fn send_code<S>(State(state): State<UiState<S>>, headers: HeaderMap) -> Response
+pub async fn send_code<S>(
+    State(state): State<UiState<S>>,
+    headers: HeaderMap,
+    Form(form): Form<CodeForm>,
+) -> Response
 where
     S: AuthStorage,
 {
+    let back = path(&safe_path(form.return_to.as_deref()));
     let Some(session) = current(&state, &headers).await else {
-        return sign_in_first(PATH);
+        return sign_in_first(&back);
     };
-    let flash = match session.user.email {
-        Some(email) => crate::confirm::mail_code(&state, email).await,
-        None => Flash::Error("This account has no address yet.".into()),
+    let Some(email) = session.user.email else {
+        return flash_to(
+            &back,
+            &Flash::Error("This account has no address yet.".into()),
+        );
     };
-    flash_to(PATH, &flash)
+    let flash = crate::confirm::mail_code(&state, email).await;
+    // Refused or not: one mailed a moment ago is typed in the same field.
+    flash_to(&code_asked(&back), &flash)
 }
 
 /// `POST /account/email/confirm`: the code that was mailed.
@@ -191,13 +226,18 @@ pub async fn confirm_email<S>(
 where
     S: AuthStorage,
 {
+    let return_to = safe_path(form.return_to.as_deref());
+    let back = path(&return_to);
     let Some(token) = token_of(&headers, &state.cookie) else {
-        return sign_in_first(PATH);
+        return sign_in_first(&back);
     };
     match state.auth.confirm_address(&token, &form.code).await {
-        Ok(()) => flash_to(PATH, &Flash::Ok("Your address is confirmed.".into())),
-        Err(AuthFlowError::SessionExpired) => sign_in_first(PATH),
-        Err(error) => flash_to(PATH, &crate::confirm::not_right(&error)),
+        Ok(()) => {
+            let next = if return_to == "/" { PATH } else { &return_to };
+            flash_to(next, &Flash::Ok("Your address is confirmed.".into()))
+        }
+        Err(AuthFlowError::SessionExpired) => sign_in_first(&back),
+        Err(error) => flash_to(&code_asked(&back), &crate::confirm::not_right(&error)),
     }
 }
 
@@ -334,6 +374,8 @@ fn ProfileView(
     image: String,
     email: String,
     email_verified: bool,
+    return_to: String,
+    sent: bool,
     flash: Option<Flash>,
 ) -> Element {
     rsx! {
@@ -365,7 +407,7 @@ fn ProfileView(
             }
         }
 
-        section { class: "panel",
+        section { id: "email", class: "panel",
             h2 { "Email address" }
             p { class: "hint",
                 if email_verified {
@@ -375,13 +417,22 @@ fn ProfileView(
                 }
             }
             if !email_verified && !email.is_empty() {
-                form { method: "post", action: "/account/email/code", class: "stack",
-                    button { r#type: "submit", "Send a code" }
-                }
-                form { method: "post", action: "/account/email/confirm", class: "stack",
-                    label { r#for: "code", "Code" }
-                    input { id: "code", name: "code", required: true, autocomplete: "one-time-code", autocapitalize: "characters", spellcheck: "false" }
-                    button { r#type: "submit", "Confirm address" }
+                if sent {
+                    form { method: "post", action: "/account/email/confirm", class: "stack",
+                        input { r#type: "hidden", name: "return_to", value: "{return_to}" }
+                        label { r#for: "code", "Code" }
+                        input { id: "code", name: "code", required: true, autofocus: true, autocomplete: "one-time-code", autocapitalize: "characters", spellcheck: "false" }
+                        button { r#type: "submit", "Confirm address" }
+                    }
+                    form { method: "post", action: "/account/email/code", class: "inline",
+                        input { r#type: "hidden", name: "return_to", value: "{return_to}" }
+                        button { r#type: "submit", class: "link", "Send another code" }
+                    }
+                } else {
+                    form { method: "post", action: "/account/email/code", class: "stack",
+                        input { r#type: "hidden", name: "return_to", value: "{return_to}" }
+                        button { r#type: "submit", "Send a code" }
+                    }
                 }
             }
             form { method: "post", action: "/account/email", class: "stack",
