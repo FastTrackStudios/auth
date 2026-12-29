@@ -2,6 +2,8 @@
 
 use sea_orm_migration::prelude::*;
 
+/// Every table a server needs: the ones its database records as it always
+/// did, then [`AdditionsMigrator`]'s.
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -14,6 +16,63 @@ impl MigratorTrait for Migrator {
             Box::new(m20261019_000001_create_devices::Migration),
             Box::new(m20261024_000001_device_relay_url::Migration),
         ]
+    }
+
+    /// `steps` counts this list's own; the additions come and go whole.
+    async fn up<'c, C>(db: C, steps: Option<u32>) -> Result<(), DbErr>
+    where
+        C: IntoSchemaManagerConnection<'c>,
+    {
+        let db = db.into_schema_manager_connection();
+        Recorded::up(again(&db), steps).await?;
+        match steps {
+            None => AdditionsMigrator::up(db, None).await,
+            Some(_) => Ok(()),
+        }
+    }
+
+    async fn down<'c, C>(db: C, steps: Option<u32>) -> Result<(), DbErr>
+    where
+        C: IntoSchemaManagerConnection<'c>,
+    {
+        let db = db.into_schema_manager_connection();
+        AdditionsMigrator::down(again(&db), None).await?;
+        Recorded::down(db, steps).await
+    }
+}
+
+const fn again<'c>(db: &SchemaManagerConnection<'c>) -> SchemaManagerConnection<'c> {
+    match db {
+        SchemaManagerConnection::Connection(db) => SchemaManagerConnection::Connection(db),
+        SchemaManagerConnection::Transaction(db) => SchemaManagerConnection::Transaction(db),
+    }
+}
+
+/// [`Migrator`]'s own list, and no more: all that a server from before the
+/// additions runs.
+struct Recorded;
+
+impl MigratorTrait for Recorded {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        Migrator::migrations()
+    }
+}
+
+// r[impl auth.app-devices.additions]
+/// The tables no older server knows of, in a migration table of their own.
+///
+/// `sea-orm-migration` refuses to start on a database that records a
+/// migration it doesn't have, so one more entry in [`Migrator`]'s list would
+/// keep the server of before from being put back.
+pub struct AdditionsMigrator;
+
+impl MigratorTrait for AdditionsMigrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![Box::new(m20261228_000001_create_app_devices::Migration)]
+    }
+
+    fn migration_table_name() -> DynIden {
+        Alias::new("auth_additions_migrations").into_iden()
     }
 }
 
@@ -994,7 +1053,7 @@ mod tests {
     use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
     use sea_orm_migration::MigratorTrait;
 
-    use super::Migrator;
+    use super::{AdditionsMigrator, Migrator, Recorded};
 
     // r[verify auth.storage.migrations-create-tables]
     // r[verify auth.storage.unique-indexes]
@@ -1011,6 +1070,20 @@ mod tests {
         Migrator::down(&db, None)
             .await
             .expect("roll back auth migrations");
+    }
+
+    /// The server of before runs its own list alone, on a database that has
+    /// the additions: put back, it starts; and the newer one after it.
+    #[tokio::test]
+    async fn the_server_of_before_starts_beside_the_additions() {
+        let db = Database::connect("sqlite::memory:").await.expect("sqlite");
+        Migrator::up(&db, None).await.expect("the newer server");
+        Recorded::up(&db, None).await.expect("the one of before");
+        Migrator::up(&db, None).await.expect("the newer one again");
+        AdditionsMigrator::down(&db, None)
+            .await
+            .expect("the additions taken out");
+        Recorded::up(&db, None).await.expect("the one of before");
     }
 
     // r[verify auth.storage.migration-compatibility]
@@ -1430,5 +1503,203 @@ mod m20261019_000001_create_devices {
         DisplayName,
         FirstDeviceId,
         CreatedAt,
+    }
+}
+
+/// An app's own devices on an account (`auth_proto::app_device`), the logins
+/// that may introduce one, and which key each has. Tables of their own: a
+/// server of before runs on beside them.
+mod m20261228_000001_create_app_devices {
+    use sea_orm_migration::prelude::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &'static str {
+            "m20261228_000001_create_app_devices"
+        }
+    }
+
+    fn text<T: IntoIden>(col: T) -> ColumnDef {
+        ColumnDef::new(col).string().not_null().to_owned()
+    }
+
+    fn id<T: IntoIden>(col: T) -> ColumnDef {
+        ColumnDef::new(col).uuid().not_null().to_owned()
+    }
+
+    fn ts<T: IntoIden>(col: T) -> ColumnDef {
+        ColumnDef::new(col)
+            .timestamp_with_time_zone()
+            .not_null()
+            .to_owned()
+    }
+
+    async fn index<T: Iden + Copy + 'static>(
+        manager: &SchemaManager<'_>,
+        name: &str,
+        table: T,
+        cols: &[T],
+        unique: bool,
+    ) -> Result<(), DbErr> {
+        let mut index = Index::create();
+        index.name(name).table(table).if_not_exists();
+        for col in cols {
+            index.col(*col);
+        }
+        if unique {
+            index.unique();
+        }
+        manager.create_index(index).await
+    }
+
+    async fn devices(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+        use AuthAppDevices as D;
+        manager
+            .create_table(
+                Table::create()
+                    .table(D::Table)
+                    .if_not_exists()
+                    .col(id(D::Id).primary_key())
+                    .col(id(D::UserId))
+                    .col(text(D::App))
+                    .col(text(D::Key))
+                    .col(text(D::Name))
+                    .col(text(D::Platform))
+                    .col(ColumnDef::new(D::RelayUrl).string().null())
+                    .col(id(D::SessionId))
+                    .col(ts(D::LoginEndsAt))
+                    .col(ColumnDef::new(D::SignIn).string().null())
+                    .col(ColumnDef::new(D::ProvedAt).big_integer().not_null())
+                    .col(ts(D::CreatedAt))
+                    .col(ts(D::LastSeenAt))
+                    .col(ColumnDef::new(D::EndedAt).timestamp_with_time_zone().null())
+                    .to_owned(),
+            )
+            .await?;
+        for (name, cols, unique) in [
+            (
+                "idx_auth_app_devices_key",
+                &[D::App, D::Key, D::UserId][..],
+                true,
+            ),
+            ("idx_auth_app_devices_user", &[D::UserId, D::App], false),
+            ("idx_auth_app_devices_session", &[D::SessionId], false),
+            ("idx_auth_app_devices_sign_in", &[D::SignIn], false),
+        ] {
+            index(manager, name, D::Table, cols, unique).await?;
+        }
+        // On one account at a time: the database holds it, whoever asks at
+        // the same moment.
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "create unique index if not exists idx_auth_app_devices_on \
+                 on auth_app_devices (app, key) where ended_at is null",
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn logins(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+        use AuthLogins as L;
+        manager
+            .create_table(
+                Table::create()
+                    .table(L::Table)
+                    .if_not_exists()
+                    .col(id(L::SessionId).primary_key())
+                    .col(id(L::LoginId))
+                    .col(id(L::UserId))
+                    .col(ColumnDef::new(L::SignIn).string().null())
+                    .col(ts(L::At))
+                    .to_owned(),
+            )
+            .await?;
+        index(manager, "idx_auth_logins_at", L::Table, &[L::At], false).await
+    }
+
+    async fn introductions(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+        use AuthAppIntroductions as I;
+        manager
+            .create_table(
+                Table::create()
+                    .table(I::Table)
+                    .if_not_exists()
+                    .col(id(I::Id).primary_key())
+                    .col(text(I::App))
+                    .col(id(I::LoginId))
+                    .col(id(I::UserId))
+                    .col(text(I::Key))
+                    .col(ts(I::At))
+                    .to_owned(),
+            )
+            .await?;
+        let login = "idx_auth_app_introductions_login";
+        index(manager, login, I::Table, &[I::LoginId, I::App], true).await
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            devices(manager).await?;
+            logins(manager).await?;
+            introductions(manager).await
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            let mut drop = Table::drop();
+            drop.if_exists();
+            for table in [
+                AuthAppIntroductions::Table.into_iden(),
+                AuthLogins::Table.into_iden(),
+                AuthAppDevices::Table.into_iden(),
+            ] {
+                manager
+                    .drop_table(drop.clone().table(table).to_owned())
+                    .await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Iden, Clone, Copy)]
+    enum AuthAppDevices {
+        Table,
+        Id,
+        UserId,
+        App,
+        Key,
+        Name,
+        Platform,
+        RelayUrl,
+        SessionId,
+        LoginEndsAt,
+        SignIn,
+        ProvedAt,
+        CreatedAt,
+        LastSeenAt,
+        EndedAt,
+    }
+
+    #[derive(Iden, Clone, Copy)]
+    enum AuthLogins {
+        Table,
+        SessionId,
+        LoginId,
+        UserId,
+        SignIn,
+        At,
+    }
+
+    #[derive(Iden, Clone, Copy)]
+    enum AuthAppIntroductions {
+        Table,
+        Id,
+        App,
+        LoginId,
+        UserId,
+        Key,
+        At,
     }
 }

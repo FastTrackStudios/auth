@@ -473,6 +473,14 @@ where
     // A session the dev stack's auto sign-in made for this request: its
     // cookie goes back with the redirect.
     let mut signed_in_here = None;
+    // r[impl auth.oidc.prompt-login]
+    // "Ask them again" (OIDC's `prompt=login`): the form, signed in or not,
+    // and back here without the asking. The person logs in afresh, which is
+    // what lets an app put this device's key on their account
+    // (`auth::app_devices`). A program has no form to be shown.
+    if from_browser && let Some(uri) = without_login_prompt(&uri) {
+        return Ok(Redirect::to(&sign_in_url(&uri)).into_response());
+    }
     let session_token = match session_token_from_headers(&headers, &state.cookie) {
         Some(token) => token,
         None if !from_browser => {
@@ -843,6 +851,33 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 fn sign_in_url(uri: &Uri) -> String {
     let original = uri.path_and_query().map_or("/", |pq| pq.as_str());
     format!("/login?return_to={}", percent_encode_query(original))
+}
+
+/// `uri` with `login` taken out of its `prompt`; `None` when it asks for no
+/// login. Everything else in it stays as it was written.
+fn without_login_prompt(uri: &Uri) -> Option<Uri> {
+    let query = uri.query()?;
+    let mut asked = false;
+    let rest: Vec<String> = query
+        .split('&')
+        .filter_map(|pair| {
+            let Some(prompt) = pair.strip_prefix("prompt=") else {
+                return Some(pair.to_owned());
+            };
+            let (login, others): (Vec<&str>, Vec<&str>) = prompt
+                .split(['+', ' '])
+                .flat_map(|part| part.split("%20"))
+                .filter(|part| !part.is_empty())
+                .partition(|part| *part == "login");
+            if login.is_empty() {
+                return Some(pair.to_owned());
+            }
+            asked = true;
+            (!others.is_empty()).then(|| format!("prompt={}", others.join("%20")))
+        })
+        .collect();
+    let back = format!("{}?{}", uri.path(), rest.join("&"));
+    asked.then(|| back.parse().ok()).flatten()
 }
 
 /// Percent-encode for use as a query-string *value*.

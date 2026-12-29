@@ -45,6 +45,7 @@ pub mod components;
 pub mod confirm;
 pub mod consent;
 pub mod device;
+pub mod first_proof;
 pub mod guest;
 pub mod last_login;
 pub mod login;
@@ -184,6 +185,8 @@ where
             get(login::link_page::<S>).post(login::send_link::<S>),
         )
         .route("/login/magic", get(login::magic_callback::<S>))
+        .route("/login/keep", post(first_proof::keep::<S>))
+        .route("/login/remove", post(first_proof::remove::<S>))
         // The step between a password and a session. Not under
         // `/account`, because at this moment there is no usable session
         // for an account page to render from.

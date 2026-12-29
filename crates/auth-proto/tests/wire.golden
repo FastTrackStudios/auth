@@ -33,6 +33,9 @@ vox OrganizationService.join_by_link MethodId(7918352320188777463)
 vox DeviceService.register_device MethodId(9006196999075710943)
 vox DeviceService.list_devices MethodId(9475007773574552997)
 vox DeviceService.forget_device MethodId(4239644468833434180)
+vox DeviceService.introduce_app_device MethodId(11343742699803127681)
+vox DeviceService.list_app_devices MethodId(6933752391908879882)
+vox DeviceService.remove_app_device MethodId(9421673680744861919)
 http AuthService.sign_up_email_password POST /auth/sign-up/email
 http AuthService.sign_in_email_password POST /auth/sign-in/email
 http AuthService.start_device_sign_in POST /auth/device/code
@@ -68,3 +71,6 @@ http OrganizationService.join_by_link POST /auth/organization/join
 http DeviceService.register_device POST /auth/devices/register
 http DeviceService.list_devices POST /auth/devices/list
 http DeviceService.forget_device POST /auth/devices/forget
+http DeviceService.introduce_app_device POST /auth/devices/app/introduce
+http DeviceService.list_app_devices POST /auth/devices/app/list
+http DeviceService.remove_app_device POST /auth/devices/app/remove

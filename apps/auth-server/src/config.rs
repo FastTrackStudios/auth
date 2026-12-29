@@ -307,6 +307,9 @@ struct OidcClientJson {
     /// exchange): off unless set.
     #[serde(default)]
     issue_sessions: bool,
+    /// The apps whose devices it may put on an account.
+    #[serde(default)]
+    device_apps: Vec<String>,
     /// Every key this version does not know; see [`unknown_key`]. A map
     /// because `flatten` needs one; the values are read only to refuse an
     /// object, never kept past parsing nor reported.
@@ -329,6 +332,7 @@ const GUARDED_KEYS: &[&str] = &[
     "rotate_refresh_tokens",
     "disabled",
     "issue_sessions",
+    "device_apps",
 ];
 
 /// Other words for the two keys that widen access when missing: a client
@@ -417,6 +421,7 @@ impl From<OidcClientJson> for OidcClientConfig {
             rotate_refresh_tokens: value.rotate_refresh_tokens,
             disabled: value.disabled,
             issue_sessions: value.issue_sessions,
+            device_apps: value.device_apps,
         }
     }
 }

@@ -72,3 +72,8 @@ metadata.
 r[auth.oidc.plugin-routes]
 The OIDC provider plugin descriptor MUST reference generated command
 metadata so Rust, Axum, Vox, and OpenAPI expose the same operation ids.
+
+r[auth.oidc.prompt-login]
+An authorization request from a browser with `prompt=login` MUST be answered
+with the sign-in form even when the person is signed in, and go on after a
+new login without asking again. Requests without it MUST be unaffected.

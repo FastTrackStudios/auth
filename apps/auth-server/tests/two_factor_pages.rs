@@ -22,7 +22,7 @@ use architect_auth::db::{AuthSeaOrmStorage, Migrator};
 use auth_server::{ServerConfig, server};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use sea_orm::Database;
+use sea_orm::{ConnectionTrait as _, Database};
 use sea_orm_migration::MigratorTrait;
 use tower::ServiceExt;
 
@@ -35,15 +35,16 @@ fn test_config() -> ServerConfig {
     }
 }
 
-async fn app() -> axum::Router {
+async fn app() -> (axum::Router, sea_orm::DatabaseConnection) {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     Migrator::up(&db, None).await.unwrap();
     let config = test_config();
-    let auth = server::build_engine(&config, AuthSeaOrmStorage::new(db)).unwrap();
-    server::app_router(&config, auth).unwrap()
+    let auth = server::build_engine(&config, AuthSeaOrmStorage::new(db.clone())).unwrap();
+    (server::app_router(&config, auth).unwrap(), db)
 }
 
-async fn signed_up(app: &axum::Router, email: &str) -> String {
+/// An account with a proven address, which a second factor takes.
+async fn signed_up(app: &axum::Router, db: &sea_orm::DatabaseConnection, email: &str) -> String {
     let response = app
         .clone()
         .oneshot(
@@ -63,6 +64,8 @@ async fn signed_up(app: &axum::Router, email: &str) -> String {
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let proven = "update auth_users set email_verified = true";
+    db.execute_unprepared(proven).await.unwrap();
     json["token"].as_str().unwrap().to_owned()
 }
 
@@ -232,8 +235,8 @@ async fn enrolled(app: &axum::Router, token: &str) -> (String, Vec<String>) {
 
 #[tokio::test]
 async fn the_enrolment_page_shows_a_qr_a_secret_and_ten_codes() {
-    let app = app().await;
-    let token = signed_up(&app, "ada@example.com").await;
+    let (app, db) = app().await;
+    let token = signed_up(&app, &db, "ada@example.com").await;
     let (secret, codes) = enrolled(&app, &token).await;
 
     assert!(!secret.is_empty());
@@ -255,8 +258,8 @@ async fn the_enrolment_page_shows_a_qr_a_secret_and_ten_codes() {
 
 #[tokio::test]
 async fn a_second_factor_account_can_still_sign_in_through_the_form() {
-    let app = app().await;
-    let token = signed_up(&app, "ada@example.com").await;
+    let (app, db) = app().await;
+    let token = signed_up(&app, &db, "ada@example.com").await;
     let (secret, _) = enrolled(&app, &token).await;
 
     // The form post, exactly as the login page makes it.
@@ -322,8 +325,8 @@ async fn a_second_factor_account_can_still_sign_in_through_the_form() {
 
 #[tokio::test]
 async fn a_backup_code_gets_you_in_when_the_phone_is_gone() {
-    let app = app().await;
-    let token = signed_up(&app, "ada@example.com").await;
+    let (app, db) = app().await;
+    let token = signed_up(&app, &db, "ada@example.com").await;
     let (_, codes) = enrolled(&app, &token).await;
 
     let (_, _, set_cookie) = post(
@@ -379,7 +382,7 @@ async fn a_backup_code_gets_you_in_when_the_phone_is_gone() {
 
 #[tokio::test]
 async fn the_challenge_refuses_a_browser_with_no_session_at_all() {
-    let app = app().await;
+    let (app, _) = app().await;
     let (status, location, _) = get(&app, "/login/two-factor", None).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location, "/login");
@@ -387,8 +390,8 @@ async fn the_challenge_refuses_a_browser_with_no_session_at_all() {
 
 #[tokio::test]
 async fn turning_it_off_needs_proof_and_then_sign_in_is_one_step_again() {
-    let app = app().await;
-    let token = signed_up(&app, "ada@example.com").await;
+    let (app, db) = app().await;
+    let token = signed_up(&app, &db, "ada@example.com").await;
     let (secret, _) = enrolled(&app, &token).await;
 
     let (_, location, _) = post(

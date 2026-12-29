@@ -36,6 +36,29 @@ r[auth.verify.by-code]
 Whoever is signed in to an account MUST be able to prove its address with a
 code sent to it. Nothing in the account changes by that.
 
+r[auth.verify.who]
+A mailed link MUST prove an address only for a person signed in to the account
+it is about.
+
+r[auth.verify.first-proof]
+Whoever comes in by mail to an account whose address isn't proven, and that has
+other ways in, MUST be asked whether they set those up. Until they answered,
+nobody is signed in, nothing is removed and the address isn't proven. Those they
+know (shown by the account's password) stay; else they are removed together, with
+every session and app device, the person's computers, the mark of the
+organization those share and a second factor that was begun, in one step.
+Organizations and who is in them stay. The question is answered once: a second
+answer, in another window, MUST change nothing and sign nobody in. Coming in by one of those ways asks nothing and removes nothing. The page of a
+password reset says what else is there and takes the same answer.
+
+r[auth.verify.ways-in-take-turns]
+Whatever changes how to get into an account (a linked account, a password, a
+passkey, an API key, an agent, a second factor, an address, a number, a computer)
+MUST look at the session it is done with, and write, while it holds the account;
+so must whatever ends the account's sessions. A sign-in MUST look again, the
+same way, that what it used is still the account's, and else MUST end its
+session.
+
 r[auth.verify.resend-throttle]
 Verification resend commands SHOULD be rate-limited by identifier to
 avoid email abuse.

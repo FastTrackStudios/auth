@@ -22,6 +22,8 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::app_device::{AppDeviceIntroduction, AppDevices, DeviceProof};
+
 /// One install, signed in as `user_id`.
 #[auth_macros::entity(table_name = "auth_devices")]
 #[derive(Eq)]
@@ -194,6 +196,35 @@ pub trait DeviceService {
         token: String,
         device_id: Uuid,
     ) -> Result<(), crate::AuthFlowError>;
+
+    /// Put an app's own key on the account ([`crate::app_device`]). `token`
+    /// is a session's or a first-party app's access token, of a login a few
+    /// minutes old at most that has introduced no other key of that app;
+    /// the key's proof is over [`crate::app_device::AppDeviceIntroduction::signed_with`].
+    #[http(path = "devices/app/introduce")]
+    async fn introduce_app_device(
+        &self,
+        token: String,
+        device: AppDeviceIntroduction,
+        proof: DeviceProof,
+    ) -> Result<AppDevices, crate::AuthFlowError>;
+
+    /// The devices of the asking one's app on its account. By the key's
+    /// proof alone; refused once the device is off the account.
+    #[http(path = "devices/app/list")]
+    async fn list_app_devices(
+        &self,
+        proof: DeviceProof,
+    ) -> Result<AppDevices, crate::AuthFlowError>;
+
+    /// Take the device whose key is `key` off the account: any of its
+    /// devices may, itself too (signing out). The proof is over `key`.
+    #[http(path = "devices/app/remove")]
+    async fn remove_app_device(
+        &self,
+        key: String,
+        proof: DeviceProof,
+    ) -> Result<AppDevices, crate::AuthFlowError>;
 }
 
 /// What [`ensure_registered`] did.

@@ -8,17 +8,21 @@ pub use auth_proto::*;
 pub mod backend_db {
     pub use auth_db::*;
 
+    mod app_devices;
+    mod set_up;
     mod storage;
 
     pub use storage::AuthSeaOrmStorage;
 }
 
+pub mod app_devices;
 pub mod commands;
 pub mod config;
 pub mod confirm;
 pub mod crypto;
 pub mod devices;
 pub mod expiry;
+pub mod first_proof;
 pub mod flows;
 pub mod guesses;
 pub mod percent;

@@ -15,7 +15,8 @@ use auth_proto::{
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::{ArchitectAuth, AuthStorage};
+use crate::storage::SetUp;
+use crate::{ArchitectAuth, AuthStorage, CurrentSession};
 
 const NAME_MAX: usize = 80;
 const PLATFORM_MAX: usize = 24;
@@ -29,7 +30,7 @@ fn invalid(what: &str) -> AuthFlowError {
 
 /// A device name a person typed or the OS gave: trimmed, one line,
 /// bounded.
-fn clean_name(raw: &str) -> Result<String, AuthFlowError> {
+pub(crate) fn clean_name(raw: &str) -> Result<String, AuthFlowError> {
     let name: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
     if name.is_empty() || name.chars().count() > NAME_MAX {
         return Err(invalid("a device needs a name of at most 80 characters"));
@@ -37,7 +38,7 @@ fn clean_name(raw: &str) -> Result<String, AuthFlowError> {
     Ok(name)
 }
 
-fn clean_platform(raw: &str) -> Result<String, AuthFlowError> {
+pub(crate) fn clean_platform(raw: &str) -> Result<String, AuthFlowError> {
     let p = raw.trim().to_ascii_lowercase();
     let ok = !p.is_empty()
         && p.len() <= PLATFORM_MAX
@@ -69,7 +70,7 @@ const RELAY_URL_MAX: usize = 512;
 
 /// An iroh relay's URL: `https://` (or `http://` for a local relay), no
 /// whitespace. Only its shape is checked; the dialler connects to it.
-fn clean_relay(raw: Option<String>) -> Result<Option<String>, AuthFlowError> {
+pub(crate) fn clean_relay(raw: Option<String>) -> Result<Option<String>, AuthFlowError> {
     let Some(url) = raw.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()) else {
         return Ok(None);
     };
@@ -131,7 +132,12 @@ where
         token: &str,
         registration: DeviceRegistration,
     ) -> Result<DeviceDirectory, AuthFlowError> {
-        let user = self.session_caller(token).await?;
+        let bundle = self
+            .current_session(CurrentSession {
+                token: token.to_owned(),
+            })
+            .await?;
+        let user = bundle.user;
         if registration.device_id.is_nil() {
             return Err(invalid("a device needs its id"));
         }
@@ -154,33 +160,29 @@ where
                 relay_url = relay_url.or(held.relay_url);
             }
         }
-        if let Some(org) = offer {
-            if self.storage.find_account_org(user.id).await?.is_none() {
-                self.storage
-                    .claim_account_org(AuthAccountOrg {
-                        id: Uuid::new_v4(),
-                        user_id: user.id,
-                        org_id: org.id,
-                        slug: org.slug,
-                        display_name: org.display_name,
-                        first_device_id: registration.device_id,
-                        created_at: Utc::now(),
-                    })
-                    .await?;
-            }
-        }
         let now = Utc::now();
+        // Taken only if the account has none yet.
+        let org = offer.map(|org| AuthAccountOrg {
+            id: Uuid::new_v4(),
+            user_id: user.id,
+            org_id: org.id,
+            slug: org.slug,
+            display_name: org.display_name,
+            first_device_id: registration.device_id,
+            created_at: now,
+        });
+        let device = AuthDevice {
+            id: registration.device_id,
+            user_id: user.id,
+            name,
+            platform,
+            endpoint_id,
+            relay_url,
+            created_at: now,
+            last_seen_at: now,
+        };
         self.storage
-            .upsert_device(AuthDevice {
-                id: registration.device_id,
-                user_id: user.id,
-                name,
-                platform,
-                endpoint_id,
-                relay_url,
-                created_at: now,
-                last_seen_at: now,
-            })
+            .set_up(bundle.session.id, SetUp::Computer(device, org))
             .await?;
         self.directory_for(user.id).await
     }

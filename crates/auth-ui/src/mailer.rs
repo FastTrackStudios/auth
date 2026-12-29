@@ -75,6 +75,12 @@ pub fn log_only() -> Arc<dyn LoginMailer> {
 /// force it to stub a method it can never implement. Same rule about
 /// errors — a phone-number page that answered differently for numbers
 /// it knows is the same oracle in a different shape.
+///
+/// The first sender that really sends brings a lock with it: a number is
+/// proven for one account at most (`auth.phone.proven`), and
+/// `confirm_phone_number` in the `auth` crate looks for its holder before it
+/// writes. Two proofs of one number have to take turns there, as
+/// `hold_user` makes them do for one account.
 #[async_trait]
 pub trait SmsSender: Send + Sync + 'static {
     async fn send_login_code(&self, to: &str, code: &str);

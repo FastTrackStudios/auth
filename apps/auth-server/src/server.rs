@@ -129,6 +129,10 @@ pub async fn build(config: &ServerConfig) -> eyre::Result<AuthServer> {
     }
 
     let auth = build_engine(config, AuthSeaOrmStorage::new(db.clone()))?;
+    // What ended while a server ran that knows nothing of them.
+    auth.settle_app_devices()
+        .await
+        .map_err(|error| eyre::eyre!("settle app devices: {error}"))?;
 
     if let Some(path) = config.import_snapshot.as_deref() {
         match crate::dev::import_file(&db, &config.database_url, path).await {

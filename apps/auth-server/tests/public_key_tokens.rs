@@ -51,6 +51,7 @@ fn client(id: &str, first_party: bool) -> OidcClientConfig {
         rotate_refresh_tokens: false,
         disabled: false,
         issue_sessions: false,
+        device_apps: Vec::new(),
     }
 }
 

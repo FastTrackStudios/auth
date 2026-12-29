@@ -87,6 +87,7 @@ where
         rsx! {
             StatusView {
                 enabled: session.user.two_factor_enabled,
+                address_confirmed: session.user.email_verified,
                 flash: Flash::from_query(q.ok.as_deref(), q.error.as_deref()),
             }
         },
@@ -279,7 +280,7 @@ where
 // ── Views ────────────────────────────────────────────────────────────
 
 #[component]
-fn StatusView(enabled: bool, flash: Option<Flash>) -> Element {
+fn StatusView(enabled: bool, address_confirmed: bool, flash: Option<Flash>) -> Element {
     rsx! {
         FlashLine { flash }
 
@@ -308,6 +309,11 @@ fn StatusView(enabled: bool, flash: Option<Flash>) -> Element {
                 }
                 button { r#type: "submit", class: "danger", "Turn off two-factor" }
             }
+        } else if !address_confirmed {
+            p { class: "hint",
+                "Confirm your address first. Then you can set this up."
+            }
+            a { class: "button", href: "/account/profile", "Confirm it on your profile" }
         } else {
             form { method: "post", action: "{PATH}/enroll", class: "stack",
                 p { class: "hint",

@@ -25,12 +25,13 @@
 //! methods, and answer with a redirect — so the two surfaces cannot
 //! drift, because there is only one implementation underneath.
 
+use architect_auth::first_proof::{SetUpBefore, WaysIn};
 use architect_auth::{
     AuthStorage, CompletePasswordReset, CreateEmailPasswordUser, CurrentSession,
     RequestEmailVerification, RequestPasswordReset, VerifyEmail,
     transport::{AuthCookieConfig, axum::session_token_from_headers},
 };
-use auth_proto::{AuthSessionBundle, SignInEmailPassword};
+use auth_proto::{AuthFlowError, AuthSessionBundle, SignInEmailPassword};
 use auth_ui::chrome::{STYLE, Shell};
 use axum::{
     Router,
@@ -80,7 +81,7 @@ where
         )
         .route(
             "/reset-password",
-            get(reset_password_page).post(reset_password_submit::<S>),
+            get(reset_password_page::<S>).post(reset_password_submit::<S>),
         )
         // The front door. Typing the bare host is what somebody does
         // when they want to manage their account, and it answered 404 —
@@ -306,6 +307,9 @@ pub struct ResetForm {
     pub email: String,
     pub token: String,
     pub password: String,
+    /// What to do with what else was set up: `keep` or `remove`.
+    #[serde(default)]
+    pub before: Option<String>,
     #[serde(default)]
     pub return_to: Option<String>,
 }
@@ -368,14 +372,39 @@ where
     )
 }
 
-async fn reset_password_page(Query(q): Query<ResetQuery>) -> Html<String> {
-    Html(render_with_reset(
-        Screen::ResetPassword,
-        &safe_return_to(q.return_to.as_deref()),
-        None,
-        q.email.as_deref().unwrap_or(""),
-        q.token.as_deref().unwrap_or(""),
-    ))
+async fn reset_password_page<S>(
+    State(state): State<HttpState<S>>,
+    Query(q): Query<ResetQuery>,
+) -> Response
+where
+    S: AuthStorage,
+{
+    let (email, token) = (q.email.unwrap_or_default(), q.token.unwrap_or_default());
+    let return_to = safe_return_to(q.return_to.as_deref());
+    reset_form(&state, email, token, &return_to, None).await
+}
+
+/// The form a mailed reset link opens. What else was set up in an account
+/// whose address isn't proven is said here, before anything happens.
+async fn reset_form<S>(
+    state: &HttpState<S>,
+    email: String,
+    token: String,
+    return_to: &str,
+    error: Option<&str>,
+) -> Response
+where
+    S: AuthStorage,
+{
+    let before = state.auth.set_up_beside_password(&email, &token).await;
+    let before = auth_ui::first_proof::listed(&before.unwrap_or_default());
+    let reset = Reset {
+        email,
+        token,
+        before,
+    };
+    let screen = Screen::ResetPassword;
+    Html(render_full(screen, return_to, error, reset, &[], None)).into_response()
 }
 
 async fn reset_password_submit<S>(
@@ -386,25 +415,39 @@ where
     S: AuthStorage,
 {
     let return_to = safe_return_to(form.return_to.as_deref());
+    let again = |why| {
+        reset_form(
+            &state,
+            form.email.clone(),
+            form.token.clone(),
+            &return_to,
+            Some(why),
+        )
+    };
 
     if form.password.chars().count() < 8 {
-        return Html(render_with_reset(
-            Screen::ResetPassword,
-            &return_to,
-            Some("Password must be at least 8 characters."),
-            &form.email,
-            &form.token,
-        ))
-        .into_response();
+        return again("Password must be at least 8 characters.").await;
+    }
+    let before = match form.before.as_deref() {
+        Some("keep") => Some(SetUpBefore::Keep),
+        Some("remove") => Some(SetUpBefore::Remove),
+        _ => None,
+    };
+    let asked = state.auth.set_up_beside_password(&form.email, &form.token);
+    if before.is_none() && asked.await.is_ok_and(|others| !others.is_empty()) {
+        return again("Say what to do with what else was set up.").await;
     }
 
     match state
         .auth
-        .complete_password_reset(CompletePasswordReset {
-            email: form.email.clone(),
-            token: form.token.clone(),
-            new_password: form.password,
-        })
+        .complete_password_reset_and(
+            CompletePasswordReset {
+                email: form.email.clone(),
+                token: form.token.clone(),
+                new_password: form.password.clone(),
+            },
+            before,
+        )
         .await
     {
         Ok(()) => {
@@ -413,24 +456,20 @@ where
                 "Password changed",
                 "You were signed out everywhere. Sign in with your new password.",
                 &return_to,
-                still_work(left.unwrap_or_default()),
+                still_work(&left.unwrap_or_default()),
             )
         }
         // A used or expired link is the common case, not an attack, so it
         // says so plainly instead of failing blank.
-        Err(_) => Html(render_with_reset(
-            Screen::ResetPassword,
-            &return_to,
-            Some("That reset link is no longer valid. Ask for a new one."),
-            &form.email,
-            &form.token,
-        ))
-        .into_response(),
+        Err(_) => again("That reset link is no longer valid. Ask for a new one.").await,
     }
 }
 
+/// A mailed link proves the address of the person who opens it, so it wants
+/// to know who that is: anybody can have asked for it.
 async fn verify_email_page<S>(
     State(state): State<HttpState<S>>,
+    headers: HeaderMap,
     Query(q): Query<VerifyQuery>,
 ) -> Response
 where
@@ -441,31 +480,39 @@ where
         .as_deref()
         .and_then(|id| uuid::Uuid::parse_str(id).ok());
 
-    let ok = match (parsed, q.token.as_deref()) {
-        (Some(user_id), Some(token)) => state
-            .auth
-            .verify_email(VerifyEmail {
+    let done = match (parsed, q.token) {
+        (Some(user_id), Some(token)) => {
+            let back = format!(
+                "/verify-email?user_id={user_id}&token={}",
+                architect_auth::percent::encode_component(&token)
+            );
+            let session_token =
+                auth_ui::page::token_of(&headers, &state.cookie).unwrap_or_default();
+            let verified = state.auth.verify_email(VerifyEmail {
+                session_token,
                 user_id,
-                token: token.to_owned(),
-            })
-            .await
-            .is_ok(),
-        _ => false,
+                token,
+            });
+            verified.await.map_err(|error| (error, back))
+        }
+        _ => Err((AuthFlowError::InvalidCredentials, String::new())),
     };
 
-    if ok {
-        notice(
-            "Email confirmed",
-            "Your account is ready. You can sign in.",
-            "/",
-        )
-    } else {
-        notice(
+    match done {
+        Ok(()) => notice("Email confirmed", "Your account is ready.", "/"),
+        Err((AuthFlowError::VerificationRequired, back)) => notice(
+            "Sign in to confirm",
+            "Sign in to the account this link is for, and your address is \
+             confirmed. If you didn't create it, reset its password: the \
+             account is then yours alone.",
+            &back,
+        ),
+        Err(_) => notice(
             "That link did not work",
             "It was used already, is too old, or went to an address the account no \
              longer has. Sign in, and have a code sent to you on your profile page.",
             "/account/profile",
-        )
+        ),
     }
 }
 
@@ -475,12 +522,15 @@ fn notice(title: &str, message: &str, return_to: &str) -> Response {
 }
 
 /// What a new password leaves working, each with the page to review it on.
-fn still_work((keys, agents): (usize, usize)) -> Vec<(&'static str, &'static str)> {
+fn still_work(left: &WaysIn) -> Vec<(&'static str, &'static str)> {
     let mut lines = Vec::new();
-    if keys > 0 {
+    if left.second_factor {
+        lines.push(("Two-factor is still on.", "/account/two-factor"));
+    }
+    if left.api_keys > 0 {
         lines.push(("Your API keys still work.", "/account/api-keys"));
     }
-    if agents > 0 {
+    if left.agents > 0 {
         lines.push(("Your linked agents still work.", "/orgs"));
     }
     lines
@@ -569,8 +619,7 @@ where
         Screen::SignIn,
         &safe_return_to(q.return_to.as_deref()),
         q.error.as_deref().map(describe_social_error),
-        "",
-        "",
+        Reset::default(),
         &state.social.sign_in_providers(),
         auth_ui::last_login::recall(&headers),
     ))
@@ -845,7 +894,7 @@ impl Screen {
 }
 
 fn render(screen: Screen, return_to: &str, error: Option<&str>) -> String {
-    render_full(screen, return_to, error, "", "", &[], None)
+    render_full(screen, return_to, error, Reset::default(), &[], None)
 }
 
 /// As [`render`], with the social buttons for the configured providers.
@@ -855,36 +904,23 @@ fn render_page(
     error: Option<&str>,
     providers: &[Provider],
 ) -> String {
-    render_full(screen, return_to, error, "", "", providers, None)
+    render_full(screen, return_to, error, Reset::default(), providers, None)
 }
 
-/// As [`render`], but carrying the credentials a password reset needs.
-/// Kept separate so the four existing call sites do not grow two empty
-/// arguments they have no use for.
-fn render_with_reset(
-    screen: Screen,
-    return_to: &str,
-    error: Option<&str>,
-    reset_email: &str,
-    reset_token: &str,
-) -> String {
-    render_full(
-        screen,
-        return_to,
-        error,
-        reset_email,
-        reset_token,
-        &[],
-        None,
-    )
+/// What the reset form carries besides the password.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Reset {
+    email: String,
+    token: String,
+    /// What else was set up before the address was proven, to be decided on.
+    before: Vec<String>,
 }
 
 fn render_full(
     screen: Screen,
     return_to: &str,
     error: Option<&str>,
-    reset_email: &str,
-    reset_token: &str,
+    reset: Reset,
     providers: &[Provider],
     last_login: Option<String>,
 ) -> String {
@@ -893,8 +929,7 @@ fn render_full(
             screen,
             return_to: return_to.to_owned(),
             error: error.map(std::borrow::ToOwned::to_owned),
-            reset_email: reset_email.to_owned(),
-            reset_token: reset_token.to_owned(),
+            reset,
             providers: providers.to_vec(),
             last_login,
         }
@@ -911,6 +946,7 @@ fn Notice(
     return_to: String,
     review: Vec<(&'static str, &'static str)>,
 ) -> Element {
+    let return_to = architect_auth::percent::encode_component(&return_to);
     rsx! {
         head {
             meta { charset: "utf-8" }
@@ -973,8 +1009,7 @@ fn Page(
     screen: Screen,
     return_to: String,
     error: Option<String>,
-    reset_email: String,
-    reset_token: String,
+    reset: Reset,
     providers: Vec<Provider>,
     last_login: Option<String>,
 ) -> Element {
@@ -1079,8 +1114,8 @@ fn Page(
                     // POST and the token never lands in a Referer header
                     // on the way out.
                     if screen == Screen::ResetPassword {
-                        input { r#type: "hidden", name: "email", value: "{reset_email}" }
-                        input { r#type: "hidden", name: "token", value: "{reset_token}" }
+                        input { r#type: "hidden", name: "email", value: "{reset.email}" }
+                        input { r#type: "hidden", name: "token", value: "{reset.token}" }
                     }
 
                     if screen.wants_password() {
@@ -1097,6 +1132,25 @@ fn Page(
                         required: true,
                         minlength: if matches!(screen, Screen::SignUp | Screen::ResetPassword) { "8" } else { "1" },
                     }
+                    }
+
+                    if !reset.before.is_empty() {
+                        p { class: "hint",
+                            "Nobody had confirmed {reset.email} before. Its account also has:"
+                        }
+                        ul { class: "hint",
+                            for line in reset.before {
+                                li { "{line}" }
+                            }
+                        }
+                        label { class: "choice",
+                            input { r#type: "radio", name: "before", value: "keep", required: true }
+                            "I set these up. Leave them."
+                        }
+                        label { class: "choice",
+                            input { r#type: "radio", name: "before", value: "remove", required: true }
+                            "I didn't. Remove them. This can't be undone."
+                        }
                     }
 
                     button { r#type: "submit", "{screen.submit()}" }

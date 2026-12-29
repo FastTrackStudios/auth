@@ -188,6 +188,8 @@ main input {
   border: 1px solid var(--line-strong);
   border-radius: 8px;
 }
+main label.choice { display: flex; gap: .6rem; margin-bottom: .8rem; color: var(--fg); font-size: .95rem; }
+main label.choice input { flex: none; width: auto; margin: .2rem 0 0; }
 main input:hover { border-color: var(--subtle); }
 main input:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; border-color: var(--fg); }
 main button {
@@ -204,6 +206,8 @@ main button {
 }
 main button:hover { background: #fff; }
 main button:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+main button.secondary { color: var(--fg); background: var(--surface); border: 1px solid var(--line-strong); }
+main button.secondary:hover { background: var(--raised); border-color: var(--subtle); }
 /* provider buttons: the mark, then the words, centred as one unit */
 .social { display: grid; gap: .6rem; }
 main a.button {

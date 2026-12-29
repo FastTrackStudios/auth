@@ -18,6 +18,13 @@ Two-factor authentication MUST NOT be marked enabled until the user
 successfully proves possession of the newly generated factor. Until then its
 codes and backup codes MUST NOT complete a sign-in.
 
+r[auth.twofactor.proven-address]
+A second factor MUST be set up only in an account whose address is proven, and
+its person MUST NOT change the address while one is on: else whoever reads the address's
+mail, or sets a new password with it, is asked for a factor they never saw. One
+that is on MUST be turned off, with its proof, before another is set up. One
+that was turned on before this rule stays on.
+
 r[auth.twofactor.signin-required]
 Users with two-factor enabled MUST complete a second-factor challenge
 before a normal active session is issued.

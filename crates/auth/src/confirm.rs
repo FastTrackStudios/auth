@@ -7,7 +7,7 @@
 //! it say so with
 //! [`AuthFlowError::VerificationRequired`].
 
-use auth_proto::{AuthFlowError, AuthVerificationCreate};
+use auth_proto::{AuthFlowError, AuthUser, AuthVerificationCreate};
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -61,20 +61,7 @@ where
             .await?;
         match self.confirm_with(session_token).await? {
             ConfirmWith::Password => {
-                let account = self
-                    .storage
-                    .find_password_account_by_user_id(bundle.user.id)
-                    .await?;
-                let hash = account
-                    .and_then(|account| account.password_hash)
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
-                let guess = self
-                    .count_try(&PASSWORDS, &signs_in_as(&bundle.user))
-                    .await?;
-                if !verify_password(answer, &hash).map_err(|_| AuthFlowError::InvalidCredentials)? {
-                    return Err(AuthFlowError::InvalidCredentials);
-                }
-                self.forgive(guess).await?;
+                self.require_password(&bundle.user, answer).await?;
             }
             ConfirmWith::CodeTo(_) => self.confirm_address(session_token, answer).await?,
             ConfirmWith::Nothing => return Err(AuthFlowError::InvalidCredentials),
@@ -87,6 +74,27 @@ where
             })
             .await
             .map(|_| ())
+    }
+
+    /// Refuse an `answer` that isn't the password of `user`, and count it.
+    /// What is kept of the password, for [`Self::still_the_password`].
+    pub(crate) async fn require_password(
+        &self,
+        user: &AuthUser,
+        answer: &str,
+    ) -> Result<String, AuthFlowError> {
+        let refused = AuthFlowError::InvalidCredentials;
+        let account = self.storage.find_password_account_by_user_id(user.id);
+        let hash = account
+            .await?
+            .and_then(|account| account.password_hash)
+            .ok_or_else(|| refused.clone())?;
+        let guess = self.count_try(&PASSWORDS, &signs_in_as(user)).await?;
+        if !verify_password(answer, &hash).map_err(|_| refused.clone())? {
+            return Err(refused);
+        }
+        self.forgive(guess).await?;
+        Ok(hash)
     }
 
     // r[impl auth.verify.by-code]

@@ -134,6 +134,11 @@ pub struct OidcClientConfig {
     /// [`crate::TOKEN_EXCHANGE`]): what its vox calls (organizations,
     /// devices, an org's node) authenticate. Off for every other client.
     pub issue_sessions: bool,
+    /// The apps whose devices this client's access tokens may put on an
+    /// account (`r[auth.app-devices.introduce]`): `["session"]` on the
+    /// client Session signs in with. Read on a first-party client only;
+    /// default none.
+    pub device_apps: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

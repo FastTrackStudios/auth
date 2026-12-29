@@ -2,14 +2,14 @@
 
 use async_trait::async_trait;
 use auth_proto::{
-    AuthAccount, AuthAccountCreate, AuthAgentLink, AuthAgentLinkCreate, AuthApiKey,
-    AuthApiKeyCreate, AuthFlowError, AuthInvitation, AuthInvitationCreate, AuthInviteLink,
-    AuthInviteLinkCreate, AuthMember, AuthMemberCreate, AuthOrganization, AuthOrganizationCreate,
-    AuthOrganizationRole, AuthOrganizationRoleCreate, AuthPasskey, AuthPasskeyCeremony,
-    AuthPasskeyCeremonyCreate, AuthPasskeyCreate, AuthSession, AuthSessionCreate, AuthTeam,
-    AuthTeamCreate, AuthTeamMember, AuthTeamMemberCreate, AuthTwoFactor, AuthTwoFactorCreate,
-    AuthUser, AuthUserCreate, AuthVerification, AuthVerificationCreate,
-    email_change::AuthEmailChange,
+    AuthAccount, AuthAccountCreate, AuthAccountOrg, AuthAgentLink, AuthAgentLinkCreate, AuthApiKey,
+    AuthApiKeyCreate, AuthDevice, AuthFlowError, AuthInvitation, AuthInvitationCreate,
+    AuthInviteLink, AuthInviteLinkCreate, AuthMember, AuthMemberCreate, AuthOrganization,
+    AuthOrganizationCreate, AuthOrganizationRole, AuthOrganizationRoleCreate, AuthPasskey,
+    AuthPasskeyCeremony, AuthPasskeyCeremonyCreate, AuthPasskeyCreate, AuthSession,
+    AuthSessionCreate, AuthTeam, AuthTeamCreate, AuthTeamMember, AuthTeamMemberCreate,
+    AuthTwoFactor, AuthTwoFactorCreate, AuthUser, AuthUserCreate, AuthVerification,
+    AuthVerificationCreate, email_change::AuthEmailChange,
 };
 use chrono::{DateTime, Utc};
 
@@ -48,6 +48,68 @@ impl AuthStorageCapabilities {
             clock,
         }
     }
+}
+
+/// What a person changes of how to get into the account they are signed in
+/// to ([`AuthStorage::set_up`]).
+#[derive(Clone, Debug)]
+pub enum SetUp {
+    LinkedAccount(AuthAccountCreate),
+    /// Another password, by its hash.
+    Password(String),
+    Passkey(AuthPasskeyCreate),
+    ApiKey(AuthApiKeyCreate),
+    Agent(AuthAgentLinkCreate),
+    /// A second factor that isn't asked for yet, instead of one begun before.
+    SecondFactor(AuthTwoFactorCreate),
+    /// And now it is.
+    SecondFactorOn,
+    /// Another address, not proven.
+    Address(String),
+    Phone {
+        number: String,
+        proven: bool,
+    },
+    /// One of the person's computers, and the organization they share if they
+    /// have none yet.
+    Computer(AuthDevice, Option<AuthAccountOrg>),
+}
+
+impl SetUp {
+    /// Whether the account `user` can have it as it is.
+    ///
+    /// A second factor and an address nobody has proven never go together:
+    /// they would keep whoever holds the address out of it.
+    // r[impl auth.twofactor.proven-address]
+    pub(crate) fn allowed(&self, user: &AuthUser) -> Result<(), AuthFlowError> {
+        let why = match self {
+            Self::SecondFactor(_) if user.two_factor_enabled => {
+                "two-factor is on already: turn it off first"
+            }
+            Self::SecondFactor(_) | Self::SecondFactorOn if !user.email_verified => {
+                "confirm your email address on your profile page first"
+            }
+            Self::Address(_) if user.two_factor_enabled => {
+                "turn off two-factor first, and on again once the new address is confirmed"
+            }
+            _ => return Ok(()),
+        };
+        Err(AuthFlowError::InvalidInput(why.into()))
+    }
+}
+
+/// What somebody signed in with.
+#[derive(Clone, Debug)]
+pub enum WayUsed {
+    /// The password, by its hash.
+    Password(String),
+    LinkedAccount {
+        provider_id: String,
+        account_id: String,
+    },
+    /// The passkey's credential id.
+    Passkey(String),
+    Phone(String),
 }
 
 #[async_trait]
@@ -153,8 +215,34 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         username: Option<String>,
         display_username: Option<String>,
         image: Option<String>,
-        metadata_json: String,
+        metadata_json: Option<String>,
     ) -> Result<AuthUser, AuthFlowError>;
+
+    /// `key` of the account's metadata is `value` from now on, or isn't there.
+    /// What else is in it stays as it is at that moment.
+    async fn set_user_metadata(
+        &self,
+        user_id: uuid::Uuid,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<AuthUser, AuthFlowError>;
+
+    /// `what` is set up by the person signed in with `session`: how to get
+    /// into its account changes nowhere else while somebody is signed in.
+    ///
+    /// The account's row is held from the look at the session to the end, so
+    /// it takes turns with what ends sessions: `SessionExpired`, and nothing
+    /// is set up, when this one is over.
+    async fn set_up(&self, session: uuid::Uuid, what: SetUp) -> Result<(), AuthFlowError>;
+
+    /// Whether `way`, which `session` was just made with, is still the
+    /// account's. It may have been taken away in between, too late to end
+    /// the session: `false`, and it is ended. In turn with the same, too.
+    async fn still_lets_in(
+        &self,
+        session: uuid::Uuid,
+        way: &WayUsed,
+    ) -> Result<bool, AuthFlowError>;
 
     async fn create_account(&self, input: AuthAccountCreate) -> Result<AuthAccount, AuthFlowError>;
 
@@ -208,15 +296,51 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         token_hash: &str,
     ) -> Result<Option<AuthSession>, AuthFlowError>;
 
+    async fn find_session_by_id(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<Option<AuthSession>, AuthFlowError>;
+
     async fn list_sessions_by_user_id(
         &self,
         user_id: uuid::Uuid,
     ) -> Result<Vec<AuthSession>, AuthFlowError>;
 
+    // Each of the four `deactivate_…` ends sessions for good, and in the
+    // same step the app devices they introduced (`auth_proto::app_device`).
+    // The two that end an account's also withdraw the device codes it
+    // approved and nobody has used yet, and never run beside a
+    // `renew_session` or `carry_login` of that account: one that comes after
+    // them finds its session ended.
+
     async fn deactivate_session_by_token_hash(&self, token_hash: &str)
     -> Result<(), AuthFlowError>;
 
     async fn deactivate_session_by_id(&self, session_id: uuid::Uuid) -> Result<(), AuthFlowError>;
+
+    /// Deactivate the session `from`, which `to` takes the place of: its
+    /// login's record and the app devices it introduced are `to`'s now. In
+    /// one step. `false`: `from` was over already, and so is `to` now.
+    async fn renew_session(&self, from: uuid::Uuid, to: uuid::Uuid) -> Result<bool, AuthFlowError>;
+
+    /// Record that a person logged in, and with which session.
+    async fn record_login(&self, login: auth_proto::AuthLogin) -> Result<(), AuthFlowError>;
+
+    /// The session `to` was traded for a token of sign-in `sign_in`, made in
+    /// session `from`: `from`'s login is its too, with its time. `false`:
+    /// `from` was over already, and so is `to` now.
+    async fn carry_login(
+        &self,
+        from: uuid::Uuid,
+        to: uuid::Uuid,
+        sign_in: &str,
+    ) -> Result<bool, AuthFlowError>;
+
+    /// The login a session is of. `None`: unknown, so an old one.
+    async fn find_login(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<Option<auth_proto::AuthLogin>, AuthFlowError>;
 
     /// Turn on a sign-in that waits for its second factor
     /// ([`AuthSession::awaits_second_factor`]). One that was ended stays so:
@@ -292,6 +416,21 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         email: &str,
     ) -> Result<(), AuthFlowError>;
 
+    /// The holder of the address `email` starts afresh: it is proven, and what
+    /// was set up while it wasn't is gone, in one step. That is every session
+    /// and app device, the linked accounts, passkeys, API keys and agents, a
+    /// phone number, a second factor that was begun, the person's computers
+    /// and the mark of the organization those share (not the organization),
+    /// and the password unless `keep_password`. An account whose address is
+    /// another or proven, or with a second factor that is on, is left alone:
+    /// `false`.
+    async fn prove_address(
+        &self,
+        user_id: uuid::Uuid,
+        email: &str,
+        keep_password: bool,
+    ) -> Result<bool, AuthFlowError>;
+
     async fn create_api_key(&self, input: AuthApiKeyCreate) -> Result<AuthApiKey, AuthFlowError>;
 
     async fn find_api_key_by_hash(
@@ -331,8 +470,6 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
 
     async fn set_api_key_enabled(&self, id: uuid::Uuid, enabled: bool)
     -> Result<(), AuthFlowError>;
-
-    async fn create_passkey(&self, input: AuthPasskeyCreate) -> Result<AuthPasskey, AuthFlowError>;
 
     async fn find_passkey_by_credential_id(
         &self,
@@ -427,11 +564,6 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
 
     // ── Linked agents ─────────────────────────────────────────────
 
-    async fn create_agent_link(
-        &self,
-        input: AuthAgentLinkCreate,
-    ) -> Result<AuthAgentLink, AuthFlowError>;
-
     async fn list_agent_links_for_owner(
         &self,
         owner_user_id: uuid::Uuid,
@@ -456,14 +588,6 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         id: uuid::Uuid,
     ) -> Result<Option<auth_proto::AuthDevice>, AuthFlowError>;
 
-    /// Insert the device, or update its name, platform, endpoint and
-    /// last-seen time when the row exists. The caller has already checked
-    /// the row belongs to `device.user_id`.
-    async fn upsert_device(
-        &self,
-        device: auth_proto::AuthDevice,
-    ) -> Result<auth_proto::AuthDevice, AuthFlowError>;
-
     /// The account's devices, oldest first.
     async fn list_devices_for_user(
         &self,
@@ -477,17 +601,75 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         user_id: uuid::Uuid,
     ) -> Result<bool, AuthFlowError>;
 
+    // ── An app's own devices (`auth_proto::app_device`) ───────────
+
+    /// Every row of the key: the account it is on, and those it was on.
+    async fn list_app_devices_by_key(
+        &self,
+        app: &str,
+        key: &str,
+    ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError>;
+
+    /// That a login has introduced this key to the app. `false`: it has
+    /// introduced another, whatever became of that one since.
+    async fn claim_app_introduction(
+        &self,
+        introduction: auth_proto::AuthAppIntroduction,
+    ) -> Result<bool, AuthFlowError>;
+
+    /// The device on its account by a login made at `login_at`, and its key
+    /// off any other. `false`, all found out in one step with the writing:
+    /// its session is over, its key was taken off this account since the
+    /// login, or its proof isn't later than the key's last.
+    async fn put_app_device(
+        &self,
+        device: auth_proto::AuthAppDevice,
+        login_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, AuthFlowError>;
+
+    /// The device of row `id` has proved itself at `at`: seen now. `false`:
+    /// it proved itself then or later before, or is off that account. One
+    /// conditional write, so a proof counts once however many servers are
+    /// asked, and for the account it was checked against.
+    async fn prove_app_device(&self, id: uuid::Uuid, at: i64) -> Result<bool, AuthFlowError>;
+
+    /// The devices of `app` that are on the account, oldest first.
+    async fn list_app_devices_for_user(
+        &self,
+        user_id: uuid::Uuid,
+        app: &str,
+    ) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError>;
+
+    /// Every device that is on an account.
+    async fn list_app_devices(&self) -> Result<Vec<auth_proto::AuthAppDevice>, AuthFlowError>;
+
+    /// The key is off the account from now on. The row stays, to say so.
+    async fn end_app_device(
+        &self,
+        user_id: uuid::Uuid,
+        app: &str,
+        key: &str,
+    ) -> Result<(), AuthFlowError>;
+
+    /// `device` is off the account, if its session and its sign-in are still
+    /// those it says. `false`: they aren't, or it was off already.
+    async fn end_app_device_of_session(
+        &self,
+        device: &auth_proto::AuthAppDevice,
+    ) -> Result<bool, AuthFlowError>;
+
+    /// The devices sign-in `sign_in` introduced are off their account, and
+    /// `mark`, if given, says that it is revoked: in one step.
+    async fn revoke_sign_in(
+        &self,
+        sign_in: &str,
+        mark: Option<AuthVerificationCreate>,
+    ) -> Result<(), AuthFlowError>;
+
     async fn find_account_org(
         &self,
         user_id: uuid::Uuid,
     ) -> Result<Option<auth_proto::AuthAccountOrg>, AuthFlowError>;
-
-    /// Record the account's shared org — unless it has one, in which case
-    /// that one is returned unchanged (the first offer wins).
-    async fn claim_account_org(
-        &self,
-        org: auth_proto::AuthAccountOrg,
-    ) -> Result<auth_proto::AuthAccountOrg, AuthFlowError>;
 
     async fn find_member(
         &self,
@@ -720,11 +902,6 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         counter: i64,
         backed_up: bool,
     ) -> Result<AuthPasskey, AuthFlowError>;
-
-    async fn create_two_factor(
-        &self,
-        input: AuthTwoFactorCreate,
-    ) -> Result<AuthTwoFactor, AuthFlowError>;
 
     async fn find_two_factor_by_user_id(
         &self,
