@@ -216,7 +216,7 @@ where
         .route("/admin/users/impersonate", post(admin::impersonate::<S>))
         .route("/admin/stop-impersonating", post(admin::stop::<S>))
         .with_state(state.clone());
-    Router::new()
+    let person = Router::new()
         // ── What the pages are drawn with ─────────────────────────
         .route("/auth/assets/{file}", get(assets::serve))
         // ── The person ────────────────────────────────────────────
@@ -319,9 +319,6 @@ where
         .route("/invite/{id}/accept", post(orgs::accept_invitation::<S>))
         .route("/invite/{id}/reject", post(orgs::reject_invitation::<S>))
         .route("/join", get(orgs::join_page::<S>).post(orgs::join::<S>))
-        .with_state(state)
-        .merge(own_pages::from_own_pages(
-            ways_in.merge(operator),
-            &base_url,
-        ))
+        .with_state(state);
+    own_pages::from_own_pages(person.merge(ways_in).merge(operator), &base_url)
 }

@@ -240,6 +240,18 @@ pub mod admin {
                 .await
         }
 
+        /// The same with NO admin session, as [`Self::set_user_password_local_trusted`]:
+        /// for an admin who has lost their own, when there is no other admin.
+        // r[impl auth.admin.disable-two-factor-operator]
+        pub async fn disable_two_factor_local_trusted(
+            &self,
+            user_id: uuid::Uuid,
+        ) -> Result<(), AuthFlowError> {
+            self.storage
+                .set_up(By::Operator(user_id), SetUp::SecondFactorOff)
+                .await
+        }
+
         /// Grant or clear the `admin` role with NO admin session —
         /// operator tooling authorized by possession of the data root.
         ///
@@ -417,9 +429,7 @@ pub mod admin {
             if !owns_session {
                 return Err(AuthFlowError::PermissionDenied);
             }
-            self.storage
-                .deactivate_session_by_id(input.session_id)
-                .await?;
+            self.end_session(input.session_id).await?;
             self.record_admin_audit(admin.id, Some(input.user_id), "admin.revoke_user_session")
                 .await
         }
@@ -477,6 +487,7 @@ pub mod admin {
             self.storage
                 .deactivate_session_by_id(bundle.session.id)
                 .await
+                .map(|_| ())
         }
 
         // r[impl auth.admin.remove-user]
@@ -1857,9 +1868,19 @@ pub mod email_password {
             if !owns_session {
                 return Err(AuthFlowError::PermissionDenied);
             }
-            self.storage
-                .deactivate_session_by_id(input.session_id)
-                .await
+            self.end_session(input.session_id).await
+        }
+
+        /// Ends the session `id`. One that is over already may have been
+        /// renewed, and then goes on under another id: whoever asks is told.
+        // r[impl auth.sessions.revoke-renewed]
+        pub(crate) async fn end_session(&self, id: uuid::Uuid) -> Result<(), AuthFlowError> {
+            if self.storage.deactivate_session_by_id(id).await? {
+                return Ok(());
+            }
+            Err(AuthFlowError::InvalidInput(
+                "that session was over or renewed already: look at the list again".into(),
+            ))
         }
 
         // r[impl auth.sessions.revoke-other]
@@ -3657,10 +3678,13 @@ pub mod email_password {
                         inner.stands(session).ok_or(AuthFlowError::SessionExpired)?;
                     }
                     Because::SignedIn { session, sign_in } => {
-                        inner
+                        let from = inner
                             .stands(session)
                             .filter(|session| session.user_id == user.id)
                             .ok_or(AuthFlowError::SessionExpired)?;
+                        if from.impersonated_by.is_some() {
+                            return Err(AuthFlowError::PermissionDenied);
+                        }
                         login = inner.logins.get(&session).cloned();
                         if let Some(login) = &mut login {
                             login.sign_in = Some(sign_in);
@@ -3740,10 +3764,11 @@ pub mod email_password {
             async fn deactivate_session_by_id(
                 &self,
                 session_id: Uuid,
-            ) -> Result<(), AuthFlowError> {
+            ) -> Result<bool, AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
+                let was_on = inner.session(session_id).is_some_and(|it| it.active);
                 inner.end_sessions(|session| session.id == session_id);
-                Ok(())
+                Ok(was_on)
             }
 
             async fn finish_sign_in(&self, token_hash: &str) -> Result<(), AuthFlowError> {
@@ -17501,6 +17526,7 @@ pub mod multi_session {
 pub mod organizations {
     use chrono::Utc;
 
+    use crate::flows::email_password::is_banned;
     use crate::storage::{By, SetUp};
     use crate::{
         AcceptInvitation, AddTeamMember, ArchitectAuth, AuthStorage, AuthorizeOrganizationAction,
@@ -17706,6 +17732,10 @@ pub mod organizations {
             // under the caller's own id — the membership is theirs to
             // act on; only its origin is the owner's.
             for link in self.storage.list_agent_links_for_agent(caller_id).await? {
+                let owner = self.storage.find_user_by_id(link.owner_user_id).await?;
+                if owner.is_none_or(|owner| is_banned(&owner)) {
+                    continue;
+                }
                 for (organization, owned) in self
                     .storage
                     .list_organizations_for_user(link.owner_user_id)
@@ -19900,6 +19930,7 @@ pub mod device_authorization {
         }
 
         // r[impl auth.device.approve-deny]
+        // r[impl auth.device.own-session]
         pub async fn approve_device_code(
             &self,
             input: ApproveDeviceCode,
@@ -19909,6 +19940,9 @@ pub mod device_authorization {
                     token: input.session_token,
                 })
                 .await?;
+            if session.session.impersonated_by.is_some() {
+                return Err(AuthFlowError::PermissionDenied);
+            }
             let verification = self
                 .storage
                 .find_latest_verification_by_identifier(&device_user_identifier(&input.user_code))

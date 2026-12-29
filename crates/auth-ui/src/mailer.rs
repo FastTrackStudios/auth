@@ -1,14 +1,14 @@
 //! Getting a code or a link to somebody.
 //!
-//! Two of the sign-in routes have to *send* something, and this crate
+//! Some routes have to *send* something, and this crate
 //! deliberately knows nothing about SMTP — it renders pages. So the
 //! host supplies a sender, and the pages call it.
 //!
-//! A trait with two methods rather than a general mail interface: these
-//! are the only two messages these pages send, and naming them means a
-//! host cannot wire the wrong template into the wrong flow.
+//! A trait with a method for each message rather than a general mail
+//! interface: naming them means a host cannot wire the wrong template
+//! into the wrong flow.
 //!
-//! # Neither method returns an error
+//! # No method returns an error
 //!
 //! On purpose. A sign-in page must answer identically whether or not
 //! the address exists, and whether or not delivery succeeded — anything
@@ -27,6 +27,8 @@ pub trait LoginMailer: Send + Sync + 'static {
     async fn send_magic_link(&self, to: &str, url: &str);
     /// A short code to type back in.
     async fn send_login_code(&self, to: &str, code: &str);
+    /// That an administrator turned the account's second factor off.
+    async fn send_second_factor_off(&self, to: &str);
 }
 
 /// The default: writes the message to the log instead of sending it.
@@ -58,6 +60,14 @@ impl LoginMailer for LogOnlyMailer {
             %to,
             %code,
             "no mailer is configured — the sign-in code is only in this log"
+        );
+    }
+
+    async fn send_second_factor_off(&self, to: &str) {
+        tracing::warn!(
+            target: "auth_ui::mail",
+            %to,
+            "no mailer is configured — nobody is told that their second factor is off"
         );
     }
 }

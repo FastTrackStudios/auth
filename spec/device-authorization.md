@@ -18,6 +18,10 @@ r[auth.device.approve-deny]
 User-code approval MUST require an authenticated session, and denial MUST
 cause device polling to fail without issuing a session.
 
+r[auth.device.own-session]
+An approval MUST be the person's own: a session that impersonates somebody
+MUST be refused before the user code is looked up.
+
 r[auth.device.approval-session]
 An approval MUST stand only while the session it was given in does: once that
 session is signed out, revoked or expired, the device MUST be issued none. A

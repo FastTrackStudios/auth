@@ -47,6 +47,8 @@ impl auth_ui::mailer::LoginMailer for Outbox {
     async fn send_login_code(&self, to: &str, code: &str) {
         self.0.lock().unwrap().push((to.into(), code.into()));
     }
+
+    async fn send_second_factor_off(&self, _: &str) {}
 }
 
 #[derive(Clone)]

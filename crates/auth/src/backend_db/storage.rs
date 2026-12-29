@@ -606,17 +606,21 @@ impl AuthStorage for AuthSeaOrmStorage {
         token_hash: &str,
     ) -> Result<(), AuthFlowError> {
         match self.find_session_by_token_hash(token_hash).await? {
-            Some(session) => self.deactivate_session_by_id(session.id).await,
+            Some(session) => self.deactivate_session_by_id(session.id).await.map(|_| ()),
             None => Ok(()),
         }
     }
 
-    async fn deactivate_session_by_id(&self, session_id: Uuid) -> Result<(), AuthFlowError> {
+    async fn deactivate_session_by_id(&self, session_id: Uuid) -> Result<bool, AuthFlowError> {
         let session = AuthSessionColumn::Id.eq(session_id);
         let devices = AuthAppDeviceColumn::SessionId.eq(session_id);
         self.db
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
-                Box::pin(async move { app_devices::end_sessions(txn, session, devices).await })
+            .transaction::<_, bool, sea_orm::DbErr>(|txn| {
+                Box::pin(async move {
+                    let was = app_devices::held_session(txn, session_id).await?;
+                    app_devices::end_sessions(txn, session, devices).await?;
+                    Ok(was.is_some_and(|session| session.active))
+                })
             })
             .await
             .map_err(map_txn_err)

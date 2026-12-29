@@ -30,6 +30,7 @@ use axum::response::{IntoResponse as _, Response};
 use dioxus::prelude::*;
 
 use crate::UiState;
+use crate::admin::as_somebody_else;
 use crate::page::{document, sign_in_first, token_of};
 use crate::profile::message;
 
@@ -65,13 +66,14 @@ where
     let Some(token) = token_of(&headers, &state.cookie) else {
         return sign_in_first(&return_here(q.user_code.as_deref()));
     };
-    if state
-        .auth
-        .current_session(CurrentSession { token })
-        .await
-        .is_err()
-    {
+    let Ok(now) = state.auth.current_session(CurrentSession { token }).await else {
         return sign_in_first(&return_here(q.user_code.as_deref()));
+    };
+    if now.session.impersonated_by.is_some() {
+        return as_somebody_else(
+            "Connect a device",
+            "Go back to your own account to connect a device.",
+        );
     }
 
     let Some(user_code) = q

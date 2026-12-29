@@ -52,6 +52,9 @@ organization the owner is in that the agent is not, with the owner's
 role lowered to the cap; the agent's own membership MUST take
 precedence, and `owner` MUST never be inherited.
 
+r[auth.org.linked-agent-ban]
+While its owner is banned, a link MUST give the agent nothing.
+
 r[auth.org.active-session]
 When a session has an active organization, commands scoped to that
 organization MUST confirm the user is still an active member.

@@ -589,7 +589,10 @@ mod tests {
 
     /// The columns `code` sets, but for when a row was changed.
     fn sets(code: &str) -> BTreeSet<String> {
-        let tight = code.replace(' ', "");
+        let mut tight = code.replace(' ', "");
+        for long in ["ActiveValue::", "sea_orm::"] {
+            tight = tight.replace(&format!("{long}Set("), "Set(");
+        }
         let ends_in = |text: &str| {
             let name = text
                 .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
@@ -601,8 +604,15 @@ mod tests {
             .flat_map(|how| tight.match_indices(how))
             .map(|(at, _)| ends_in(&tight[..at]))
             .collect();
-        for after in tight.split("col_expr(").skip(1) {
-            columns.insert(ends_in(after.split(',').next().unwrap_or_default()));
+        for how in ["col_expr(", ".set(", ".set_if_not_equals("] {
+            for after in tight.split(how).skip(1) {
+                columns.insert(ends_in(after.split(',').next().unwrap_or_default()));
+            }
+        }
+        for (at, _) in tight.match_indices(".into_active_value()") {
+            let set = tight[..at].rsplit([';', '{', '}', ',']).next();
+            let set = set.and_then(|it| it.split(['=', ':']).next());
+            columns.insert(ends_in(set.unwrap_or_default()));
         }
         let plain = |column: String| column.replace('_', "").to_lowercase();
         let mut columns: BTreeSet<String> = columns.into_iter().map(plain).collect();
@@ -680,6 +690,14 @@ mod tests {
             "async fn update_user_role() { let mut row: AuthUserActiveModel = it.into(); \
              row.role = Set(role); row.email_verified = Set(true); }",
             "async fn end_sessions() { AuthSessionEntity::update_many() }",
+            "async fn update_user_role() { let mut row: AuthUserActiveModel = it.into(); \
+             row.set(AuthUserColumn::EmailVerified, true.into()); }",
+            "async fn update_user_role() { let mut row: AuthUserActiveModel = it.into(); \
+             row.role = Set(role); row.email_verified = true.into_active_value(); }",
+            "async fn update_user_role() { let mut row: AuthUserActiveModel = it.into(); \
+             row.email_verified = sea_orm::ActiveValue::Set(true); }",
+            "async fn update_user_role() { AuthUserActiveModel { role: Set(role), \
+             email_verified: true.into_active_value(), ..row } }",
         ] {
             assert_eq!(seen(source).len(), 1, "{source}: {:?}", seen(source));
         }

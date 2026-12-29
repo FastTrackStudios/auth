@@ -25,11 +25,11 @@ use architect_auth::{
     AdminDisableTwoFactor, AuthStorage as _, AuthenticateApiKey, BanUser, BeginTwoFactorEnrollment,
     ChangePassword, ClaimInvitation, CompletePasswordReset, CreateApiKey,
     CreateDeviceAuthorization, CreateInvitation, CreateOrganization, CurrentSession,
-    DisableTwoFactor, LinkOAuthAccount, ListAccounts, ListAgents, ListApiKeys, ListMyInvitations,
-    ListOrganizations, NewApiKey, PollDeviceToken, RefreshSession, RequestEmailVerification,
-    RequestPasswordReset, RevokeOtherSessions, RevokeSession, SendMagicLink, SendPhoneNumberOtp,
-    SignInEmailPassword, SignInOAuthAccount, SignOut, UnbanUser, UpdatePhoneNumber,
-    VerifyPhoneNumberOtp,
+    DisableTwoFactor, LinkAgent, LinkOAuthAccount, ListAccounts, ListAgents, ListApiKeys,
+    ListMyInvitations, ListOrganizations, NewApiKey, PollDeviceToken, RefreshSession,
+    RequestEmailVerification, RequestPasswordReset, RevokeOtherSessions, RevokeSession,
+    SendMagicLink, SendPhoneNumberOtp, SignInEmailPassword, SignInOAuthAccount, SignOut, UnbanUser,
+    UpdatePhoneNumber, VerifyPhoneNumberOtp,
 };
 use auth_server::config::SocialProviderConfig;
 use auth_server::oauth::SocialState;
@@ -55,6 +55,10 @@ impl auth_ui::mailer::LoginMailer for Outbox {
     async fn send_magic_link(&self, _: &str, _: &str) {}
     async fn send_login_code(&self, to: &str, code: &str) {
         self.0.lock().unwrap().push((to.into(), code.into()));
+    }
+    async fn send_second_factor_off(&self, to: &str) {
+        let what = "second factor off".to_owned();
+        self.0.lock().unwrap().push((to.into(), what));
     }
 }
 
@@ -2231,6 +2235,7 @@ async fn an_admin_turns_off_a_second_factor_somebody_lost_and_nothing_else() {
     let done = done.await;
     assert!(done.location.contains("ok="), "{}", done.location);
 
+    assert_eq!(server.mailed("me@example.test"), "second factor off");
     assert_eq!(server.rows("auth_two_factors").await, 0);
     assert!(server.stands(&me).await, "who is signed in stays so");
     assert!(
@@ -2364,7 +2369,13 @@ async fn an_admin_signed_in_as_another_goes_back_before_managing_people() {
     let person = person.unwrap().unwrap();
     assert_eq!((person.role, person.banned), (None, false));
 
-    // The page offers the way back, and nobody to manage.
+    // Every page offers the way back, and this one nobody to manage.
+    for path in ["/account", "/account/profile", "/account/sessions", "/orgs"] {
+        let page = server.get(path, &posing).await;
+        assert!(page.body.contains("Stop impersonating"), "{path}");
+        let page = server.get(path, &admin).await;
+        assert!(!page.body.contains("Stop impersonating"), "{path}");
+    }
     let page = server.get("/admin/users", &posing).await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains("Stop impersonating"));
@@ -2373,4 +2384,183 @@ async fn an_admin_signed_in_as_another_goes_back_before_managing_people() {
     assert!(!server.stands(&posing).await);
     let page = server.get("/admin/users", &admin).await;
     assert!(page.body.contains("me@example.test"));
+}
+
+// r[verify auth.device.own-session]
+#[tokio::test]
+async fn a_device_is_approved_in_the_persons_own_session() {
+    let server = server().await;
+    let admin = server.admin().await;
+    let (me, id) = server.sign_up("me@example.test").await;
+    let form = format!("user_id={id}");
+    let posing = server.post("/admin/users/impersonate", &admin, &form).await;
+    let posing = server.renewed(&posing.session).await;
+    let tv = server.tv().await;
+    let path = format!("/auth/device?user_code={}", tv.user_code);
+    let page = server.get(&path, &posing).await;
+    assert!(page.body.contains("Stop impersonating"));
+    assert!(!page.body.contains("/auth/device/approve"));
+    assert!(!server.approve(&posing, &tv).await);
+    // A code that doesn't exist gets the same answer.
+    let code = format!("user_code={}", tv.user_code);
+    let there = server.post("/auth/device/approve", &posing, &code).await;
+    let not = server.post("/auth/device/approve", &posing, "user_code=NONE");
+    assert_eq!(there.body, not.await.body);
+
+    let page = server.get(&path, &me).await;
+    assert!(page.body.contains("/auth/device/approve"));
+    assert!(server.approve(&me, &tv).await);
+    let device = server.signs_in_on(tv).await.expect("it is signed in");
+    assert!(server.stands(&device).await);
+}
+
+/// The path of every form of the pages, read from where they are routed.
+fn forms() -> Vec<String> {
+    let routers = [
+        include_str!("../../../crates/auth-ui/src/lib.rs"),
+        include_str!("../src/ui.rs"),
+    ];
+    let mut forms = Vec::new();
+    for route in routers.iter().flat_map(|it| it.split(".route(").skip(1)) {
+        let route = route.split_once(".with_state(").map_or(route, |it| it.0);
+        let path = route.split('"').nth(1).unwrap();
+        if route.contains("post(") {
+            forms.push(path.replace("{id}", &uuid::Uuid::new_v4().to_string()));
+        }
+    }
+    forms
+}
+
+// r[verify auth.security.own-forms]
+#[tokio::test]
+async fn every_form_of_the_pages_is_taken_from_these_pages_only() {
+    let server = server().await;
+    let (me, _) = server.sign_up("me@example.test").await;
+    let tv = server.tv().await;
+    let form = format!("user_code={}", tv.user_code);
+    let forms = forms();
+    for named in ["/auth/device/approve", "/account/unlink", "/login"] {
+        assert!(forms.iter().any(|path| path == named), "{named}");
+    }
+    assert!(forms.len() > 60, "{}", forms.len());
+    let sent = async |path: &str, site: &str, body: &str| {
+        let request = Request::post(path).header("sec-fetch-site", site);
+        server.page(request, &me, body).await
+    };
+    let refused = |page: &Page| page.body.contains("<h1>Nothing was done</h1>");
+    for path in &forms {
+        for site in ["same-site", "cross-site"] {
+            let page = sent(path, site, &form).await;
+            assert_eq!(page.status, StatusCode::FORBIDDEN, "{path}");
+            assert!(refused(&page), "{path}");
+        }
+    }
+    assert!(server.stands(&me).await);
+    assert!(server.signs_in_on(tv).await.is_none());
+
+    let tv = server.tv().await;
+    let form = format!("user_code={}", tv.user_code);
+    let page = sent("/auth/device/approve", "same-origin", &form).await;
+    assert!(page.body.contains("Device connected"));
+    for path in forms.iter().filter(|path| !path.starts_with("/auth/")) {
+        assert!(!refused(&sent(path, "same-origin", "").await), "{path}");
+    }
+}
+
+// r[verify auth.admin.disable-two-factor-operator]
+#[tokio::test]
+async fn whoever_runs_the_server_helps_its_only_admin() {
+    let server = server().await;
+    let admin = server.admin().await;
+    server.turn_second_factor_on(&admin).await;
+    let token = admin.clone();
+    let bundle = server.auth.current_session(CurrentSession { token }).await;
+    let id = bundle.unwrap().user.id;
+    let off = server.auth.disable_two_factor_local_trusted(id);
+    off.await.unwrap();
+    assert!(server.stands(&admin).await);
+    assert_eq!(server.log_in("admin@example.test").await.location, "/orgs");
+}
+
+// r[verify auth.org.linked-agent-ban]
+#[tokio::test]
+async fn an_agent_has_nothing_of_its_owner_while_they_are_banned() {
+    let server = server().await;
+    let admin = server.admin().await;
+    let (owner, id) = server.sign_up("owner@example.test").await;
+    let (agent, _) = server.sign_up("agent@example.test").await;
+    server
+        .sql("update auth_users set email_verified = true")
+        .await;
+    let band = CreateOrganization {
+        session_token: owner.clone(),
+        name: "The band".into(),
+        slug: "the-band".into(),
+        logo: None,
+        metadata_json: None,
+    };
+    server.auth.create_organization(band).await.unwrap();
+    let password = format!("password={PASSWORD}");
+    server.confirm(&owner, &password).await;
+    let link = LinkAgent {
+        session_token: owner,
+        agent_email: "agent@example.test".into(),
+        max_role: "member".into(),
+    };
+    server.auth.link_agent(link).await.unwrap();
+    let sees = async || {
+        let ask = ListOrganizations {
+            session_token: agent.clone(),
+        };
+        server.auth.list_organizations(ask).await.unwrap().len()
+    };
+    assert_eq!(sees().await, 1);
+    let ban = format!("user_id={id}");
+    server.post("/admin/users/ban", &admin, &ban).await;
+    assert_eq!(sees().await, 0);
+    server.post("/admin/users/unban", &admin, &ban).await;
+    assert_eq!(sees().await, 1);
+}
+
+// r[verify auth.sessions.revoke-renewed]
+#[tokio::test]
+async fn ending_a_session_as_it_is_renewed_ends_it_or_says_so() {
+    let server = server().await;
+    let (me, _) = server.sign_up("me@example.test").await;
+    let id_of = async |token: String| {
+        let bundle = server.auth.current_session(CurrentSession { token }).await;
+        bundle.unwrap().session.id
+    };
+    for round in 0..12 {
+        let other = server.sign_in("me@example.test").await;
+        let end = RevokeSession {
+            session_token: me.clone(),
+            session_id: id_of(other.clone()).await,
+        };
+        let renew = RefreshSession { token: other };
+        let (renewed, ended) = tokio::join!(
+            server.auth.refresh_session(renew),
+            server.auth.revoke_session(end.clone())
+        );
+        let goes_on = match renewed {
+            Ok(renewed) => server.stands(&renewed.token).await,
+            Err(_) => false,
+        };
+        assert_eq!(ended.is_ok(), !goes_on, "round {round}: {ended:?}");
+    }
+    // Renewed a while ago, on a page that shows the old one still.
+    let other = server.sign_in("me@example.test").await;
+    let form = format!("session_id={}", id_of(other.clone()).await);
+    let new = server.renewed(&other).await;
+    let page = server.post("/account/sessions/revoke", &me, &form).await;
+    assert!(
+        page.location.contains("error=That%20session%20was%20over"),
+        "{}",
+        page.location
+    );
+    assert!(server.stands(&new).await);
+    let form = format!("session_id={}", id_of(new.clone()).await);
+    let page = server.post("/account/sessions/revoke", &me, &form).await;
+    assert!(page.location.contains("ok="), "{}", page.location);
+    assert!(!server.stands(&new).await);
 }
