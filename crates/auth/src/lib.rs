@@ -8,17 +8,22 @@ pub use auth_proto::*;
 pub mod backend_db {
     pub use auth_db::*;
 
+    mod app_devices;
+    mod held;
+    mod set_up;
     mod storage;
 
     pub use storage::AuthSeaOrmStorage;
 }
 
+pub mod app_devices;
 pub mod commands;
 pub mod config;
 pub mod confirm;
 pub mod crypto;
 pub mod devices;
 pub mod expiry;
+pub mod first_proof;
 pub mod flows;
 pub mod guesses;
 pub mod percent;
@@ -44,14 +49,14 @@ pub use commands::{
     ConfirmTwoFactor, ConsumeOAuthProxyCallback, CreateApiKey, CreateDeviceAuthorization,
     CreateEmailPasswordUser, CreateInvitation, CreateInviteLink, CreateOrganization,
     CreateOrganizationRole, CreateSession, CreateSiweNonce, CreateTeam, CurrentSession,
-    CustomSessionBundle, CustomSessionEnricher, DeleteApiKey, DeleteOrganization,
-    DeleteOrganizationRole, DeletePasskey, DeleteTeam, DeleteUser, DenyDeviceCode,
-    DeviceAuthorization, DeviceCodeVerification, DeviceSession, DeviceSessions, DisableTwoFactor,
-    EXCHANGE_WINDOW_SECONDS, EmailOtpVerification, ExchangeForSession, ExchangeOidcToken,
-    ForwardOAuthProxyCallback, GenerateOneTimeToken, GetApiKey, GetLastLoginMethod,
-    GetOAuthAccessToken, GetOidcUserInfo, GetOrganization, HasPermissionResult, ImpersonateUser,
-    InvitationPreview, InvitationToken, InviteLinkPreview, InviteLinkToken, IssueJwt, JwtClaims,
-    JwtKeyDescriptor, JwtKeySet, JwtToken, JwtVerification, LastLoginMethod,
+    CustomSessionBundle, CustomSessionEnricher, DeclineInvitation, DeleteApiKey,
+    DeleteOrganization, DeleteOrganizationRole, DeletePasskey, DeleteTeam, DeleteUser,
+    DenyDeviceCode, DeviceAuthorization, DeviceCodeVerification, DeviceSession, DeviceSessions,
+    DisableTwoFactor, EXCHANGE_WINDOW_SECONDS, EmailOtpVerification, ExchangeForSession,
+    ExchangeOidcToken, ForwardOAuthProxyCallback, GenerateOneTimeToken, GetApiKey,
+    GetLastLoginMethod, GetOAuthAccessToken, GetOidcUserInfo, GetOrganization, HasPermissionResult,
+    ImpersonateUser, InvitationPreview, InvitationToken, InviteLinkPreview, InviteLinkToken,
+    IssueJwt, JwtClaims, JwtKeyDescriptor, JwtKeySet, JwtToken, JwtVerification, LastLoginMethod,
     LastLoginMethodCookieConfig, LeaveOrganization, LinkAgent, LinkAnonymousEmailPassword,
     LinkOAuthAccount, LinkSiweAddress, LinkedAgent, ListAccounts, ListAgents, ListApiKeys,
     ListDeviceSessions, ListInvitations, ListInviteLinks, ListMembers, ListMyInvitations,

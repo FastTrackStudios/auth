@@ -60,6 +60,19 @@ says who (`email`) and which orgs (`orgs: [{id, slug, role}]`).
 (drive#183). Tokens signed HS256 before the switch verify until
 `AUTH_JWT_ACCEPT_HS256=false`.
 
+## Devices
+
+An app whose devices reach each other directly can keep a list of them on
+the account (`/auth/devices/app/{introduce,list,remove}`,
+[`spec/app-devices.md`](spec/app-devices.md)). A device is put on the list
+by a fresh login, and signs every later call with its own key, so no token
+is kept for it. An app asks for the login with `prompt=login` at
+`/oauth2/authorize`, which shows the form to someone already signed in.
+
+Its tables are recorded in a migration table of their own
+(`auth_additions_migrations`), so the server of before still starts on a
+database that has them. `Migrator::up` runs both.
+
 ## History
 
 Split out of FastTrackStudios/architect (`features/auth`,

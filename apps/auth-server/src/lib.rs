@@ -30,6 +30,7 @@
 //! | `POST /auth/<method>` | `AuthService` as HTTP+JSON — sign-up, sign-in, session, refresh, sign-out, profile |
 //! | `POST /auth/organization/<method>` | `OrganizationService` as HTTP+JSON — orgs, members, invitations, roles |
 //! | `POST /auth/devices/<method>` | `DeviceService` as HTTP+JSON — an account's devices and the org they share |
+//! | `POST /auth/devices/app/{introduce,list,remove}` | an app's own devices on an account, each speaking by its key |
 //! | `/.well-known/openid-configuration` | OIDC discovery |
 //! | `/oauth2/{authorize,token,userinfo}` | OIDC provider |
 //! | `/auth/jwt/jwks` (alias `/oauth2/jwks.json`) | the Ed25519 public keys access tokens are signed with |

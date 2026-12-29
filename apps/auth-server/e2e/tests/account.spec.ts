@@ -1,4 +1,4 @@
-import { confirmIn, PASSWORD, PEOPLE, expect, sheet, signIn, signUpFresh, test } from "./fixtures";
+import { confirmIn, mailedCode, PASSWORD, PEOPLE, expect, sheet, signIn, signUpFresh, test } from "./fixtures";
 
 test.describe("profile", () => {
   test("a saved name comes back on the page it was typed on", async ({ signedIn: page }) => {
@@ -93,9 +93,18 @@ test.describe("two-factor", () => {
     page,
   }) => {
     // Its own account: enrolling changes how this person signs in.
-    await signUpFresh(page);
+    const email = await signUpFresh(page);
     await confirmIn(page, "/account/two-factor");
     await expect(page.getByText(/Anyone with your password/)).toBeVisible();
+
+    // Not before the address is confirmed.
+    await expect(page.getByRole("button", { name: /set up two-factor/i })).toHaveCount(0);
+    await page.getByRole("link", { name: "Confirm it on your profile" }).click();
+    await page.getByRole("button", { name: "Send a code" }).click();
+    await page.getByLabel("Code", { exact: true }).fill(await mailedCode(email));
+    await page.getByRole("button", { name: "Confirm address" }).click();
+    await expect(page.getByRole("status")).toContainText(/address is confirmed/i);
+    await page.goto("/account/two-factor");
 
     await page.getByRole("button", { name: /set up two-factor/i }).click();
     await expect(page.getByRole("img", { name: /scan/i })).toBeVisible();

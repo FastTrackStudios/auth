@@ -22,10 +22,11 @@ use architect_auth::proto::AuthFlowError;
 use architect_auth::{
     AcceptInvitation, AddTeamMember, AuthStorage, CancelInvitation, ClaimInvitation,
     CreateInvitation, CreateInviteLink, CreateOrganization, CreateTeam, CurrentSession,
-    DeleteOrganization, DeleteTeam, LeaveOrganization, LinkAgent, ListAgents, ListInvitations,
-    ListInviteLinks, ListMembers, ListMyInvitations, ListOrganizations, ListTeamMembers, ListTeams,
-    PreviewInvitation, PreviewInviteLink, RedeemInviteLink, RejectInvitation, RemoveMember,
-    RemoveTeamMember, RevokeInviteLink, SetMemberRole, UnlinkAgent, UpdateOrganization,
+    DeclineInvitation, DeleteOrganization, DeleteTeam, LeaveOrganization, LinkAgent, ListAgents,
+    ListInvitations, ListInviteLinks, ListMembers, ListMyInvitations, ListOrganizations,
+    ListTeamMembers, ListTeams, PreviewInvitation, PreviewInviteLink, RedeemInviteLink,
+    RejectInvitation, RemoveMember, RemoveTeamMember, RevokeInviteLink, SetMemberRole, UnlinkAgent,
+    UpdateOrganization,
 };
 use axum::Form;
 use axum::extract::{Path, Query, State};
@@ -1078,22 +1079,52 @@ where
 /// `POST /invite/{id}/reject`
 pub async fn reject_invitation<S>(
     State(state): State<UiState<S>>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
     Form(form): Form<TokenForm>,
 ) -> Response
 where
     S: AuthStorage,
 {
-    // No session needed: whoever holds the token is who the invitation
-    // was for, and declining should not require signing up first.
-    let _ = state
+    // From the invitation's own link: no session needed. Whoever holds the
+    // token is who the invitation was for, and declining should not require
+    // signing up first.
+    if !form.token.is_empty() {
+        let back = format!(
+            "/invite/{id}?token={}",
+            architect_auth::percent::encode_component(&form.token)
+        );
+        let declined = state
+            .auth
+            .reject_invitation(RejectInvitation {
+                invitation_id: id,
+                token: form.token,
+            })
+            .await;
+        return match declined {
+            Ok(()) => document("Invitation declined", rsx! { Declined {} }),
+            Err(error) => flash_to(&back, &Flash::Error(message(&error))),
+        };
+    }
+    // From the account page, which has no link: the invited address answers.
+    let Some(session_token) = token_of(&headers, &state.cookie) else {
+        return sign_in_first("/orgs");
+    };
+    let declined = state
         .auth
-        .reject_invitation(RejectInvitation {
+        .decline_invitation(DeclineInvitation {
+            session_token,
             invitation_id: id,
-            token: form.token,
         })
         .await;
-    document("Invitation declined", rsx! { Declined {} })
+    match declined {
+        Ok(()) => flash_to("/orgs", &Flash::Ok("Invitation declined.".into())),
+        Err(AuthFlowError::VerificationRequired) => flash_to(
+            &crate::profile::path("/orgs"),
+            &Flash::Error("Confirm your address first.".into()),
+        ),
+        Err(error) => flash_to("/orgs", &Flash::Error(message(&error))),
+    }
 }
 
 /// `GET /join?token=…` — where an invite link lands.

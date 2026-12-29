@@ -165,6 +165,9 @@ impl Server {
             "username": null, "image": null, "metadata_json": null, "ip_address": null,
             "user_agent": null}});
         assert_eq!(self.call(HOME, "/auth/sign-up/email", "", body).await, 200);
+        // Their address is proven: a code asks them nothing more.
+        let proven = "update auth_users set email_verified = true";
+        self.db.execute_unprepared(proven).await.unwrap();
     }
 
     /// Sign in over the service's call, which has a place for an address.

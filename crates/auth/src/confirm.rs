@@ -7,12 +7,13 @@
 //! it say so with
 //! [`AuthFlowError::VerificationRequired`].
 
-use auth_proto::{AuthFlowError, AuthVerificationCreate};
+use auth_proto::{AuthFlowError, AuthUser, AuthVerificationCreate};
 use chrono::Utc;
 use uuid::Uuid;
 
 use crate::crypto::{hash_token, verify_password};
 use crate::guesses::{PASSWORDS, signs_in_as};
+use crate::storage::{By, SetUp};
 use crate::{ArchitectAuth, AuthStorage, CurrentSession, VerifyEmailOtp};
 
 /// How long a confirmation is good for.
@@ -61,20 +62,7 @@ where
             .await?;
         match self.confirm_with(session_token).await? {
             ConfirmWith::Password => {
-                let account = self
-                    .storage
-                    .find_password_account_by_user_id(bundle.user.id)
-                    .await?;
-                let hash = account
-                    .and_then(|account| account.password_hash)
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
-                let guess = self
-                    .count_try(&PASSWORDS, &signs_in_as(&bundle.user))
-                    .await?;
-                if !verify_password(answer, &hash).map_err(|_| AuthFlowError::InvalidCredentials)? {
-                    return Err(AuthFlowError::InvalidCredentials);
-                }
-                self.forgive(guess).await?;
+                self.require_password(&bundle.user, answer).await?;
             }
             ConfirmWith::CodeTo(_) => self.confirm_address(session_token, answer).await?,
             ConfirmWith::Nothing => return Err(AuthFlowError::InvalidCredentials),
@@ -87,6 +75,27 @@ where
             })
             .await
             .map(|_| ())
+    }
+
+    /// Refuse an `answer` that isn't the password of `user`, and count it.
+    /// What is kept of the password, for [`WayUsed::Password`](crate::storage::WayUsed).
+    pub(crate) async fn require_password(
+        &self,
+        user: &AuthUser,
+        answer: &str,
+    ) -> Result<String, AuthFlowError> {
+        let refused = AuthFlowError::InvalidCredentials;
+        let account = self.storage.find_password_account_by_user_id(user.id);
+        let hash = account
+            .await?
+            .and_then(|account| account.password_hash)
+            .ok_or_else(|| refused.clone())?;
+        let guess = self.count_try(&PASSWORDS, &signs_in_as(user)).await?;
+        if !verify_password(answer, &hash).map_err(|_| refused.clone())? {
+            return Err(refused);
+        }
+        self.forgive(guess).await?;
+        Ok(hash)
     }
 
     // r[impl auth.verify.by-code]
@@ -103,7 +112,9 @@ where
         session_token: &str,
         code: &str,
     ) -> Result<(), AuthFlowError> {
-        let user = self.session_caller(session_token).await?;
+        let token = session_token.to_owned();
+        let signed_in = self.current_session(CurrentSession { token }).await?;
+        let (user, session) = (signed_in.user, signed_in.session.id);
         let email = user.email.ok_or(AuthFlowError::InvalidCredentials)?;
         let proven = self.verify_email_otp(VerifyEmailOtp {
             email: email.clone(),
@@ -115,7 +126,9 @@ where
         if proven.await?.user.id != user.id {
             return Err(AuthFlowError::InvalidCredentials);
         }
-        self.storage.mark_email_verified(user.id, &email).await
+        self.storage
+            .set_up(By::Session(session), SetUp::AddressProven(email))
+            .await
     }
 
     // r[impl auth.sessions.confirmed]

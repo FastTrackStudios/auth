@@ -154,12 +154,14 @@ where
     let Some(token) = token_of(&headers, &state.cookie) else {
         return sign_in_first(&back);
     };
+    // Only what was shown: the page it goes back to says what comes next.
+    let shown = match form.password {
+        Some(_) => "Password confirmed.",
+        None => "Address confirmed.",
+    };
     let answer = form.password.or(form.code).unwrap_or_default();
     match state.auth.confirm_session(&token, &answer).await {
-        Ok(()) => flash_to(
-            &return_to,
-            &Flash::Ok("Confirmed. You can make the change now.".into()),
-        ),
+        Ok(()) => flash_to(&return_to, &Flash::Ok(shown.into())),
         Err(AuthFlowError::SessionExpired) => sign_in_first(&back),
         Err(error) => flash_to(&back, &not_right(&error)),
     }

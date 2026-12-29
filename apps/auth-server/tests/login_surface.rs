@@ -22,7 +22,7 @@ use architect_auth::db::{AuthSeaOrmStorage, Migrator};
 use auth_server::{ServerConfig, server};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use sea_orm::Database;
+use sea_orm::{ConnectionTrait as _, Database};
 use sea_orm_migration::MigratorTrait;
 use tower::ServiceExt;
 
@@ -79,6 +79,14 @@ fn test_config() -> ServerConfig {
 async fn app() -> (axum::Router, Outbox) {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     Migrator::up(&db, None).await.unwrap();
+    // Everybody here has a proven address: what is asked first of the holder
+    // of an unproven one is in `who_may.rs`.
+    db.execute_unprepared(
+        "create trigger proven after insert on auth_users when new.email is not null begin \
+         update auth_users set email_verified = 1 where id = new.id; end",
+    )
+    .await
+    .unwrap();
     let config = test_config();
     let auth = server::build_engine(&config, AuthSeaOrmStorage::new(db.clone())).unwrap();
     let outbox = Outbox::default();
@@ -618,8 +626,21 @@ async fn a_mailed_code_still_owes_the_second_factor() {
     let (app, outbox) = app().await;
     let token = signed_up(&app, "ada@example.com").await;
 
-    // Enrol through the pages.
+    // Enrol through the pages, once the address is confirmed.
     confirm(&app, &token).await;
+    for (page, body) in [
+        ("/account/email/code", String::new()),
+        ("/account/email/confirm", String::from("code=")),
+    ] {
+        let code = outbox.latest("code", "ada@example.com");
+        let body = body + &code.unwrap_or_default();
+        let request = Request::post(page)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body));
+        let answer = app.clone().oneshot(request.unwrap()).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::SEE_OTHER, "{page}");
+    }
     let response = app
         .clone()
         .oneshot(

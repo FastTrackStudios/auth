@@ -81,6 +81,18 @@ pub use auth_proto::api_key::{
     AuthApiKeyUpdate, Column as AuthApiKeyColumn, Entity as AuthApiKeyEntity,
     Model as AuthApiKeyModel, Relation as AuthApiKeyRelation,
 };
+pub use auth_proto::app_device::introduction::{
+    ActiveModel as AuthAppIntroductionActiveModel, AuthAppIntroduction,
+    Column as AuthAppIntroductionColumn, Entity as AuthAppIntroductionEntity,
+};
+pub use auth_proto::app_device::login::{
+    ActiveModel as AuthLoginActiveModel, AuthLogin, Column as AuthLoginColumn,
+    Entity as AuthLoginEntity, Model as AuthLoginModel,
+};
+pub use auth_proto::app_device::{
+    ActiveModel as AuthAppDeviceActiveModel, AuthAppDevice, Column as AuthAppDeviceColumn,
+    Entity as AuthAppDeviceEntity, Model as AuthAppDeviceModel,
+};
 pub use auth_proto::audit_event::{
     ActiveModel as AuthAuditEventRecordActiveModel, AuthAuditEventRecord,
     AuthAuditEventRecordCreate, AuthAuditEventRecordList, AuthAuditEventRecordUpdate,
@@ -176,7 +188,7 @@ pub use auth_proto::verification::{
 
 pub mod migrations;
 
-pub use migrations::Migrator;
+pub use migrations::{AdditionsMigrator, Migrator};
 
 #[cfg(test)]
 #[allow(

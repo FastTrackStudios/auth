@@ -13,19 +13,22 @@
     clippy::panic
 )]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use architect_auth::db::{AuthSeaOrmStorage, Migrator};
+use architect_auth::proto::device::{AccountOrg, DeviceRegistration};
 use architect_auth::proto::service::{EmailHistoryRequest, MigrateUserEmailRequest};
 use architect_auth::proto::{AuthFlowError, AuthService};
 use architect_auth::transport::vox::AuthVoxService;
 use architect_auth::{
-    AuthenticateApiKey, BeginTwoFactorEnrollment, ClaimInvitation, CreateInvitation,
-    CreateOrganization, CurrentSession, LinkOAuthAccount, ListAccounts, ListAgents,
-    ListMyInvitations, ListOrganizations, NewApiKey, RefreshSession, RequestEmailVerification,
-    RequestPasswordReset, RevokeOtherSessions, SendPhoneNumberOtp, SignOut, UpdatePhoneNumber,
-    VerifyPhoneNumberOtp,
+    AuthStorage as _, AuthenticateApiKey, BeginTwoFactorEnrollment, ChangePassword,
+    ClaimInvitation, CompletePasswordReset, CreateApiKey, CreateDeviceAuthorization,
+    CreateInvitation, CreateOrganization, CurrentSession, DisableTwoFactor, LinkOAuthAccount,
+    ListAccounts, ListAgents, ListApiKeys, ListMyInvitations, ListOrganizations, NewApiKey,
+    PollDeviceToken, RefreshSession, RequestEmailVerification, RequestPasswordReset,
+    RevokeOtherSessions, SendMagicLink, SendPhoneNumberOtp, SignInEmailPassword,
+    SignInOAuthAccount, SignOut, UpdatePhoneNumber, VerifyPhoneNumberOtp,
 };
 use auth_server::config::SocialProviderConfig;
 use auth_server::oauth::SocialState;
@@ -33,7 +36,7 @@ use auth_server::social::HttpProviderClient;
 use auth_server::{ServerConfig, server};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, TransactionTrait as _};
 use sea_orm_migration::MigratorTrait as _;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -66,6 +69,7 @@ struct Page {
     status: StatusCode,
     location: String,
     session: String,
+    body: String,
 }
 
 async fn database() -> DatabaseConnection {
@@ -152,20 +156,31 @@ impl Server {
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(body.to_owned()))
             .unwrap();
-        let answer = self.app.clone().oneshot(request).await.unwrap();
+        let (head, body) = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await;
         let of = |name| {
-            let of = answer.headers().get_all(name).iter();
+            let of = head.headers.get_all(name).iter();
             of.map(|value| value.to_str().unwrap().to_owned())
         };
+        let location = of(header::LOCATION).next().unwrap_or_default();
+        let session = of(header::SET_COOKIE)
+            .find_map(|cookie| {
+                let value = cookie.strip_prefix("architect-auth.session=")?;
+                Some(value.split(';').next()?.to_owned())
+            })
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body.unwrap()).into_owned();
         Page {
-            status: answer.status(),
-            location: of(header::LOCATION).next().unwrap_or_default(),
-            session: of(header::SET_COOKIE)
-                .find_map(|cookie| {
-                    let value = cookie.strip_prefix("architect-auth.session=")?;
-                    Some(value.split(';').next()?.to_owned())
-                })
-                .unwrap_or_default(),
+            status: head.status,
+            location,
+            session,
+            body,
         }
     }
 
@@ -228,6 +243,22 @@ impl Server {
     /// the names of those it did not refuse.
     async fn ways_open_to(&self, session: &str) -> Vec<&'static str> {
         let mut open = Vec::new();
+        let to_confirm = |page: &Page| page.location.starts_with("/account/confirm");
+        // First, with the address proven: a second factor takes that, and it is
+        // moved below.
+        self.sql("update auth_users set email_verified = true")
+            .await;
+        for (name, path) in [
+            ("api key", "/account/api-keys"),
+            ("second factor", "/account/two-factor/enroll"),
+        ] {
+            let page = self.post(path, session, "name=key").await;
+            // Shown on the page itself where it is made.
+            if !to_confirm(&page) {
+                assert_eq!(page.status, StatusCode::OK, "{name}: {}", page.location);
+                open.push(name);
+            }
+        }
         let input = json!({"input": {"session_token": session, "new_email": "call@example.test"}});
         if self.json("/auth/change-email", None, input).await.0 == StatusCode::OK {
             open.push("change-email");
@@ -237,7 +268,6 @@ impl Server {
             (StatusCode::OK, _) => open.push("passkey"),
             (status, why) => assert_eq!(status, StatusCode::FORBIDDEN, "{why}"),
         }
-        let to_confirm = |page: &Page| page.location.starts_with("/account/confirm");
         for (name, path, body) in [
             (
                 "email page",
@@ -257,17 +287,6 @@ impl Server {
                 open.push(name);
             }
         }
-        for (name, path) in [
-            ("api key", "/account/api-keys"),
-            ("second factor", "/account/two-factor/enroll"),
-        ] {
-            let page = self.post(path, session, "name=key").await;
-            // Shown on the page itself where it is made.
-            if !to_confirm(&page) {
-                assert_eq!(page.status, StatusCode::OK, "{name}: {}", page.location);
-                open.push(name);
-            }
-        }
         let link = "/auth/social/github/start?mode=link&return_to=%2Faccount";
         if !to_confirm(&self.page(Request::get(link), session, "").await) {
             open.push("link");
@@ -277,13 +296,13 @@ impl Server {
 }
 
 const ALL_WAYS: [&str; 8] = [
+    "api key",
+    "second factor",
     "change-email",
     "passkey",
     "email page",
     "phone",
     "agent",
-    "api key",
-    "second factor",
     "link",
 ];
 
@@ -514,10 +533,13 @@ async fn a_reset_leaves_api_keys_and_says_so_when_there_are_any() {
         let page = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
         let page = String::from_utf8(page.unwrap().to_vec()).unwrap();
         assert!(page.contains("Password changed"), "{page}");
-        page.contains("Your API keys still work.")
+        page
     };
     let (_, without) = server.sign_up("none@example.test").await;
-    assert!(!reset("none@example.test").await);
+    let page = reset("none@example.test").await;
+    for said in ["still work", "still sign", "is still on"] {
+        assert!(!page.contains(said), "{said}: {page}");
+    }
 
     // A program with the engine in it makes a key with no session; a person
     // needs one that is confirmed (`ALL_WAYS`).
@@ -527,7 +549,8 @@ async fn a_reset_leaves_api_keys_and_says_so_when_there_are_any() {
     };
     let made = server.auth.create_api_key_local_trusted(without, key);
     let made = made.await.unwrap();
-    assert!(reset("none@example.test").await);
+    let page = reset("none@example.test").await;
+    assert!(page.contains("Your API keys still work."), "{page}");
     let used = AuthenticateApiKey { key: made.key };
     let used = server.auth.authenticate_api_key(used).await.unwrap();
     assert_eq!(used.user.id, without);
@@ -597,6 +620,18 @@ impl Server {
         bundle.unwrap().user.email_verified
     }
 
+    /// Prove the account's address with the code its profile page sends.
+    async fn prove(&self, session: &str, email: &str) {
+        self.post("/account/email/code", session, "").await;
+        let code = format!("code={}", self.mailed(email));
+        self.post("/account/email/confirm", session, &code).await;
+        assert!(self.proven(session).await);
+    }
+
+    async fn get(&self, path: &str, session: &str) -> Page {
+        self.page(Request::get(path), session, "").await
+    }
+
     async fn sign_in(&self, email: &str) -> String {
         let input = json!({"input": {"email": email, "password": PASSWORD}});
         let (status, answer) = self.json("/auth/sign-in/email", None, input).await;
@@ -639,6 +674,236 @@ async fn a_code_on_the_profile_page_proves_the_address_and_everything_stays() {
         server.has(&server.sign_in("me@example.test").await).await,
         [4, 1, 8]
     );
+}
+
+/// What was set up before the address was proven, as [`Server::has`].
+const SET_UP: [usize; 3] = [4, 1, 8];
+
+impl Server {
+    /// Come in by a mailed code to an account whose address isn't proven.
+    /// What was mailed before is forgotten, for the wait between two codes; a
+    /// question that is open stays.
+    async fn asked_by_code(&self, email: &str) -> Page {
+        self.sql("delete from auth_verifications where identifier not like 'set-up-before:%'")
+            .await;
+        self.post("/login/code", "", &format!("email={email}"))
+            .await;
+        let answer = format!("email={email}&code={}", self.mailed(email));
+        self.post("/login/code/verify", "", &answer).await
+    }
+
+    async fn reset_link(&self, email: &str) -> String {
+        let asked = RequestPasswordReset {
+            email: email.into(),
+        };
+        let link = self.auth.request_password_reset(asked).await;
+        format!("email={email}&token={}", link.unwrap().token)
+    }
+
+    async fn signs_in(&self, password: &str) -> StatusCode {
+        let input = json!({"input": {"email": "me@example.test", "password": password}});
+        self.json("/auth/sign-in/email", None, input).await.0
+    }
+}
+
+/// The ticket in a page's form.
+fn ticket(page: &Page) -> String {
+    let (_, after) = page.body.split_once("name=\"ticket\"").expect("a ticket");
+    let (_, value) = after.split_once("value=\"").unwrap();
+    value.split_once('"').unwrap().0.to_owned()
+}
+
+// r[verify auth.verify.first-proof]
+#[tokio::test]
+async fn who_comes_in_by_mail_is_asked_before_anything_changes() {
+    let server = server().await;
+    let before = server.lived_in("me@example.test").await;
+    let page = server.asked_by_code("me@example.test").await;
+    assert_eq!(page.session, "", "nobody is signed in yet");
+    for said in ["Did you set this up?", "GitHub", "1 linked agent"] {
+        assert!(page.body.contains(said), "{said}: {}", page.body);
+    }
+    let link = server.auth.send_magic_link(SendMagicLink {
+        email: "me@example.test".into(),
+        callback_url: None,
+    });
+    let link = format!(
+        "/login/magic?email=me@example.test&token={}",
+        link.await.unwrap().token
+    );
+    let by_link = server.page(Request::get(link), "", "").await;
+    assert_eq!(by_link.session, "");
+    ticket(&by_link);
+    // Asked, and not answered.
+    assert_eq!(server.has(&before).await, SET_UP);
+    assert!(!server.proven(&before).await);
+
+    // "Yes, that was me."
+    let ticket = ticket(&page);
+    let wrong = format!("ticket={ticket}&password=not+it");
+    let wrong = server.post("/login/keep", "", &wrong).await;
+    assert_eq!(wrong.session, "");
+    assert!(!server.proven(&before).await);
+    let right = format!("ticket={ticket}&password={}", PASSWORD.replace(' ', "+"));
+    let kept = server.post("/login/keep", "", &right).await;
+    assert!(server.proven(&kept.session).await);
+    for session in [&before, &kept.session] {
+        assert_eq!(server.has(session).await, SET_UP);
+    }
+    // Answered once.
+    for path in ["/login/keep", "/login/remove"] {
+        assert_eq!(server.post(path, "", &right).await.session, "", "{path}");
+    }
+    assert_eq!(server.has(&before).await, SET_UP);
+}
+
+#[tokio::test]
+async fn what_somebody_else_set_up_goes_when_the_holder_of_the_address_says_so() {
+    let server = server().await;
+    let before = server.lived_in("me@example.test").await;
+    let page = server.asked_by_code("me@example.test").await;
+    let answer = format!("ticket={}", ticket(&page));
+    let page = server.post("/login/remove", "", &answer).await;
+    assert!(server.proven(&page.session).await);
+    assert_eq!(server.has(&page.session).await, [0, 0, 8]);
+    let token = before;
+    let session = server.auth.current_session(CurrentSession { token });
+    assert!(session.await.is_err(), "signed in before");
+    assert_eq!(server.signs_in(PASSWORD).await, StatusCode::UNAUTHORIZED);
+    // The next time nobody is asked.
+    server.sql("delete from auth_verifications").await;
+    server.by_code("me@example.test").await;
+}
+
+#[tokio::test]
+async fn without_a_password_the_page_says_to_sign_in_as_before() {
+    let server = server().await;
+    let before = server.lived_in("me@example.test").await;
+    server
+        .sql("delete from auth_accounts where provider_id = 'credential'")
+        .await;
+    let page = server.asked_by_code("me@example.test").await;
+    assert!(page.body.contains("Sign in the way you did before"));
+    assert!(!page.body.contains("/login/keep"));
+
+    // That way asks nothing, and the code on the profile keeps everything.
+    let by_github = server.auth.sign_in_oauth_account(SignInOAuthAccount {
+        provider_id: "github".into(),
+        account_id: "github of me@example.test".into(),
+        email: None,
+        email_verified: false,
+        name: None,
+        image: None,
+        ip_address: None,
+        user_agent: None,
+    });
+    let session = by_github.await.unwrap().token;
+    assert!(!server.proven(&session).await);
+    server.sql("delete from auth_verifications").await;
+    server.post("/account/email/code", &session, "").await;
+    let code = format!("code={}", server.mailed("me@example.test"));
+    server.post("/account/email/confirm", &session, &code).await;
+    assert!(server.proven(&session).await);
+    assert_eq!(server.has(&before).await, [3, 1, 8]);
+}
+
+/// The question goes to the address the account had.
+#[tokio::test]
+async fn an_answer_is_void_once_the_address_is_another() {
+    let server = server().await;
+    let before = server.lived_in("me@example.test").await;
+    let page = server.asked_by_code("me@example.test").await;
+    let answer = format!("ticket={}", ticket(&page));
+    server
+        .confirm(&before, &format!("password={PASSWORD}"))
+        .await;
+    let input = json!({"input": {"session_token": before, "new_email": "next@example.test"}});
+    let (status, why) = server.json("/auth/change-email", None, input).await;
+    assert_eq!(status, StatusCode::OK, "{why}");
+    assert_eq!(server.post("/login/remove", "", &answer).await.session, "");
+    assert_eq!(server.has(&before).await, SET_UP);
+}
+
+/// A second factor says who somebody is, and the mail alone doesn't.
+#[tokio::test]
+async fn an_account_with_a_second_factor_asks_for_that_and_nothing_else() {
+    let server = server().await;
+    let before = server.lived_in("me@example.test").await;
+    server
+        .sql("update auth_users set two_factor_enabled = true")
+        .await;
+    let page = server.asked_by_code("me@example.test").await;
+    assert!(page.location.starts_with("/login/two-factor"));
+    let page = server.reset_link("me@example.test").await;
+    let page = format!("/reset-password?{page}");
+    let page = server.page(Request::get(page), "", "").await;
+    assert!(!page.body.contains("name=\"before\""));
+    assert_eq!(server.has(&before).await, SET_UP);
+    assert!(!server.proven(&before).await);
+}
+
+#[tokio::test]
+async fn a_reset_says_first_what_else_it_removes_and_leaves_it_if_told_to() {
+    const NEW: &str = "another+long+battery+staple+91";
+    for (answer, left, proven) in [("keep", SET_UP, true), ("remove", [1, 0, 8], true)] {
+        let server = server().await;
+        server.lived_in("me@example.test").await;
+        let link = server.reset_link("me@example.test").await;
+        let open = Request::get(format!("/reset-password?{link}"));
+        let page = server.page(open, "", "").await;
+        for said in ["GitHub", "1 linked agent", "Leave them", "Remove them"] {
+            assert!(page.body.contains(said), "{said}: {}", page.body);
+        }
+        let form = format!("{link}&password={NEW}");
+        // No answer: nothing yet, and the link is still good.
+        server.post("/reset-password", "", &form).await;
+        assert_eq!(server.signs_in(PASSWORD).await, StatusCode::OK);
+
+        let form = format!("{form}&before={answer}");
+        let done = server.post("/reset-password", "", &form).await.body;
+        // What still opens the account is named, and only that.
+        for said in ["Your linked accounts still", "Your linked agents still"] {
+            assert_eq!(done.contains(said), answer == "keep", "{said}: {done}");
+        }
+        assert_eq!(server.signs_in(PASSWORD).await, StatusCode::UNAUTHORIZED);
+        let input = json!({"input": {"email": "me@example.test",
+            "password": NEW.replace('+', " ")}});
+        let (_, bundle) = server.json("/auth/sign-in/email", None, input).await;
+        let session = bundle["token"].as_str().unwrap();
+        assert_eq!(server.has(session).await, left, "{answer}");
+        assert_eq!(server.proven(session).await, proven, "{answer}");
+    }
+}
+
+/// An app that resets a password has nowhere to ask.
+#[tokio::test]
+async fn a_reset_nobody_was_asked_at_leaves_the_rest_and_proves_nothing() {
+    let server = server().await;
+    server.lived_in("me@example.test").await;
+    let link = server.reset_link("me@example.test").await;
+    let token = link.split_once("&token=").unwrap().1.to_owned();
+    let reset = CompletePasswordReset {
+        email: "me@example.test".into(),
+        token,
+        new_password: "another long battery staple 91".into(),
+    };
+    server.auth.complete_password_reset(reset).await.unwrap();
+    assert_eq!(server.signs_in(PASSWORD).await, StatusCode::UNAUTHORIZED);
+    let ok = server.signs_in("another long battery staple 91").await;
+    assert_eq!(ok, StatusCode::OK);
+    let by_github = server.auth.sign_in_oauth_account(SignInOAuthAccount {
+        provider_id: "github".into(),
+        account_id: "github of me@example.test".into(),
+        email: None,
+        email_verified: false,
+        name: None,
+        image: None,
+        ip_address: None,
+        user_agent: None,
+    });
+    let session = by_github.await.unwrap().token;
+    assert_eq!(server.has(&session).await, SET_UP);
+    assert!(!server.proven(&session).await);
 }
 
 // r[verify auth.verify.address]
@@ -775,6 +1040,70 @@ async fn an_invitation_by_address_is_for_a_proven_one() {
     assert_eq!(server.has(&session).await[2], 1);
 }
 
+/// Declined on the organizations page, where there is no link in hand.
+// r[verify auth.org.invite-address]
+// r[verify auth.org.invite-status]
+#[tokio::test]
+async fn an_invitation_declined_on_the_page_is_gone() {
+    let server = server().await;
+    let (owner, _) = server.sign_up("owner@example.test").await;
+    let (id, token) = invite(&server, &owner, "invited@example.test").await;
+    let decline = format!("/invite/{id}/reject");
+
+    // Only the one it was sent to, and only once the address is proven.
+    let (session, _) = server.sign_up("invited@example.test").await;
+    let refused = server.post(&decline, &session, "").await;
+    let profile = "/account/profile?return_to=%2Forgs";
+    assert!(
+        refused.location.starts_with(profile),
+        "{}",
+        refused.location
+    );
+    let (other, _) = server.sign_up("other@example.test").await;
+    server.prove(&other, "other@example.test").await;
+    let refused = server.post(&decline, &other, "").await;
+    assert!(
+        refused.location.starts_with("/orgs?error="),
+        "{}",
+        refused.location
+    );
+    server.prove(&session, "invited@example.test").await;
+    let accept = format!("/invite/{id}/accept");
+    assert!(server.get("/orgs", &session).await.body.contains(&accept));
+
+    let declined = server.post(&decline, &session, "").await;
+    assert!(
+        declined.location.starts_with("/orgs?ok="),
+        "{}",
+        declined.location
+    );
+    assert!(!server.get("/orgs", &session).await.body.contains(&accept));
+    let link = format!("token={token}");
+    for late in ["", link.as_str()] {
+        let joined = server.post(&accept, &session, late).await;
+        assert!(joined.location.contains("error="), "{}", joined.location);
+        let again = server.post(&decline, &session, late).await;
+        assert!(again.location.contains("error="), "{}", again.location);
+    }
+    assert_eq!(server.has(&session).await[2], 0);
+}
+
+/// The link declines too, and a wrong one says so.
+// r[verify auth.org.invite-token]
+#[tokio::test]
+async fn an_invitations_link_declines_it_and_a_wrong_one_does_not() {
+    let server = server().await;
+    let (owner, _) = server.sign_up("owner@example.test").await;
+    let (id, token) = invite(&server, &owner, "invited@example.test").await;
+    let decline = format!("/invite/{id}/reject");
+    let wrong = server.post(&decline, "", "token=wrong").await;
+    assert!(wrong.location.contains("error="), "{}", wrong.location);
+    let declined = server.post(&decline, "", &format!("token={token}")).await;
+    assert!(declined.body.contains("Invitation declined"));
+    let again = server.post(&decline, "", &format!("token={token}")).await;
+    assert!(again.location.contains("error="), "{}", again.location);
+}
+
 /// Whoever made the invitation has seen its link too: it lets its holder in,
 /// and says nothing of whose the address is.
 // r[verify auth.org.invite-address]
@@ -875,6 +1204,14 @@ async fn a_text_signs_nobody_in_to_an_account_that_only_says_it_has_the_number()
 }
 
 impl Server {
+    /// `id` as the database keeps it.
+    fn is(&self, id: uuid::Uuid) -> String {
+        match self.db.get_database_backend() {
+            sea_orm::DatabaseBackend::Sqlite => format!("id = x'{}'", id.simple()),
+            _ => format!("id = '{id}'"),
+        }
+    }
+
     async fn stands(&self, session: &str) -> bool {
         let token = session.to_owned();
         let bundle = self.auth.current_session(CurrentSession { token }).await;
@@ -884,6 +1221,14 @@ impl Server {
     /// A second factor begun with `session`: its key and its backup codes.
     async fn begin_second_factor(&self, session: &str) -> (String, Vec<String>) {
         self.confirm(session, &format!("password={PASSWORD}")).await;
+        let token = session.to_owned();
+        let bundle = self.auth.current_session(CurrentSession { token }).await;
+        let id = bundle.unwrap().user.id;
+        self.sql(&format!(
+            "update auth_users set email_verified = true where {}",
+            self.is(id)
+        ))
+        .await;
         let begun = self
             .auth
             .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
@@ -1091,4 +1436,655 @@ async fn a_form_sent_from_another_site_signs_nobody_in() {
     // The way here from another site is a link, and that shows the form.
     let link = Request::get("/login?return_to=%2Forgs").header("sec-fetch-site", "cross-site");
     assert_eq!(server.page(link, "", "").await.status, StatusCode::OK);
+}
+
+impl Server {
+    /// Who holds the address of an account comes in by code and says that
+    /// what is there isn't theirs.
+    async fn remove_what_is_there(&self, email: &str) -> (Page, String) {
+        let page = self.asked_by_code(email).await;
+        let answer = format!("ticket={}", ticket(&page));
+        let session = self.post("/login/remove", "", &answer).await.session;
+        (page, session)
+    }
+
+    /// `session`'s account has a computer, shared with an organization.
+    async fn has_a_computer(&self, session: &str, name: &str) {
+        let org = AccountOrg {
+            id: uuid::Uuid::new_v4(),
+            slug: "home".into(),
+            display_name: format!("{name}'s home"),
+        };
+        let computer = DeviceRegistration {
+            device_id: uuid::Uuid::new_v4(),
+            name: name.into(),
+            platform: "linux".into(),
+            endpoint_id: Some("a".repeat(64)),
+            relay_url: None,
+            offer_org: Some(org),
+        };
+        self.auth.register_device(session, computer).await.unwrap();
+    }
+
+    /// Its computers and whether they are shared.
+    async fn computers(&self, session: &str) -> (usize, bool) {
+        let list = self.auth.list_devices(session).await.unwrap();
+        (list.devices.len(), list.account_org.is_some())
+    }
+
+    async fn rows(&self, table: &str) -> usize {
+        let backend = self.db.get_database_backend();
+        let all = Statement::from_string(backend, format!("select id from {table}"));
+        self.db.query_all(all).await.unwrap().len()
+    }
+}
+
+/// One that was begun before that took a proven address.
+// r[verify auth.verify.first-proof]
+#[tokio::test]
+async fn a_second_factor_that_was_begun_is_named_and_removed() {
+    let me = "me@example.test";
+    for by_reset in [false, true] {
+        let server = server().await;
+        let (theirs, _) = server.sign_up(me).await;
+        let (_, codes) = server.begin_second_factor(&theirs).await;
+        server
+            .sql("update auth_users set email_verified = false")
+            .await;
+        if by_reset {
+            let link = server.reset_link(me).await;
+            let open = format!("/reset-password?{link}");
+            let page = server.get(&open, "").await;
+            assert!(page.body.contains("A two-factor setup"), "{}", page.body);
+            let form = format!("{link}&password=another+long+battery+staple+91&before=remove");
+            server.post("/reset-password", "", &form).await;
+        } else {
+            let (page, mine) = server.remove_what_is_there(me).await;
+            assert!(page.body.contains("A two-factor setup"), "{}", page.body);
+            assert!(server.proven(&mine).await);
+        }
+        assert_eq!(server.rows("auth_two_factors").await, 0);
+        let page = server.second_factor(&theirs, &codes[0]).await;
+        assert_eq!(page.location, "/login?return_to=%2Forgs&error=ended");
+        assert!(!server.stands(&theirs).await);
+    }
+}
+
+// r[verify auth.verify.first-proof]
+#[tokio::test]
+async fn the_computers_somebody_else_put_on_the_account_go_too() {
+    let server = server().await;
+    let me = "me@example.test";
+    let (theirs, _) = server.sign_up(me).await;
+    server.has_a_computer(&theirs, "Attic").await;
+    let (neighbour, _) = server.sign_up("neighbour@example.test").await;
+    server.has_a_computer(&neighbour, "Next door").await;
+
+    let (page, mine) = server.remove_what_is_there(me).await;
+    // No ' in what is looked for: the page escapes it.
+    for said in ["1 computer", "Its computers are shared with Attic"] {
+        assert!(page.body.contains(said), "{said}: {}", page.body);
+    }
+    assert_eq!(server.computers(&mine).await, (0, false));
+    assert_eq!(server.computers(&neighbour).await, (1, true));
+    // And mine can be put on.
+    server.has_a_computer(&mine, "Desk").await;
+    assert_eq!(server.computers(&mine).await, (1, true));
+}
+
+/// An account with everything there is: what the answer keeps and removes,
+/// and that the organizations, and who is in them, are as they were.
+// r[verify auth.verify.first-proof]
+#[tokio::test]
+async fn organizations_and_everybody_in_them_stay_with_either_answer() {
+    let me = "me@example.test";
+    for (answer, left, computers) in [
+        ("keep", SET_UP, (1, true)),
+        ("remove", [0, 0, 8], (0, false)),
+    ] {
+        let server = server().await;
+        let before = server.lived_in(me).await;
+        server.has_a_computer(&before, "Desk").await;
+        let key = server.auth.create_api_key(CreateApiKey {
+            session_token: before.clone(),
+            name: None,
+            expires_at: None,
+            permissions_json: None,
+            rate_limit_time_window: None,
+            rate_limit_max: None,
+            metadata_json: None,
+        });
+        let key = key.await.unwrap().key;
+        let (id, token) = invite(&server, &before, "friend@example.test").await;
+        let (friend, _) = server.sign_up("friend@example.test").await;
+        let join = format!("/invite/{id}/accept");
+        server.post(&join, &friend, &format!("token={token}")).await;
+        let had = server.has(&before).await;
+        let members = server.rows("auth_members").await;
+        assert_eq!((had[2], members), (9, 10), "invite() makes a ninth");
+
+        // A plain sign-in and an unanswered question change nothing.
+        let elsewhere = server.sign_in(me).await;
+        let page = server.asked_by_code(me).await;
+        assert_eq!(server.has(&before).await, had);
+        assert_eq!(server.computers(&before).await, (1, true));
+
+        let password = PASSWORD.replace(' ', "+");
+        let body = format!("ticket={}&password={password}", ticket(&page));
+        let path = format!("/login/{answer}");
+        let mine = server.post(&path, "", &body).await.session;
+        assert!(server.proven(&mine).await, "{answer}");
+        assert_eq!(server.has(&mine).await, [left[0], left[1], 9], "{answer}");
+        assert_eq!(server.computers(&mine).await, computers, "{answer}");
+        assert_eq!(server.rows("auth_members").await, members, "{answer}");
+        assert_eq!(server.rows("auth_organizations").await, 9, "{answer}");
+        assert_eq!(server.has(&friend).await[2], 1, "{answer}");
+        let owned = server.rows("auth_members where role = 'owner'").await;
+        assert_eq!(owned, 9, "{answer}");
+        let kept = answer == "keep";
+        assert_eq!(server.stands(&before).await, kept);
+        assert_eq!(server.stands(&elsewhere).await, kept);
+        let used = server.auth.authenticate_api_key(AuthenticateApiKey { key });
+        assert_eq!(used.await.is_ok(), kept);
+    }
+}
+
+/// The question open in two tabs: the first answer counts, and the other
+/// signs nobody in.
+// r[verify auth.verify.first-proof]
+#[tokio::test]
+async fn a_question_is_answered_once_in_whichever_tab() {
+    let me = "me@example.test";
+    let password = PASSWORD.replace(' ', "+");
+    for (first, left, second) in [
+        ("keep", SET_UP, "remove"),
+        ("remove", [0, 0, 8], "keep"),
+        ("remove", [0, 0, 8], "remove"),
+    ] {
+        let server = server().await;
+        server.lived_in(me).await;
+        let [one, other] = [
+            server.asked_by_code(me).await,
+            server.asked_by_code(me).await,
+        ]
+        .map(|page| format!("ticket={}&password={password}", ticket(&page)));
+        let mine = server.post(&format!("/login/{first}"), "", &one).await;
+        let mine = mine.session;
+        assert_eq!(server.has(&mine).await, left);
+        let late = server.post(&format!("/login/{second}"), "", &other).await;
+        assert_eq!(late.session, "", "{first} then {second}");
+        assert!(late.body.contains("This question is closed"));
+        assert_eq!(server.has(&mine).await, left, "{first} then {second}");
+        assert!(server.stands(&mine).await);
+    }
+}
+
+// r[verify auth.twofactor.proven-address]
+#[tokio::test]
+async fn a_second_factor_and_an_unproven_address_never_go_together() {
+    let server = server().await;
+    let me = "me@example.test";
+    let (session, user_id) = server.sign_up(me).await;
+    let confirmed = server
+        .confirm(&session, &format!("password={PASSWORD}"))
+        .await;
+    // Not that the change can be made: the address may be missing yet.
+    let said = "ok=Password%20confirmed";
+    assert!(confirmed.location.contains(said), "{}", confirmed.location);
+    let begin = async || {
+        let begun = BeginTwoFactorEnrollment {
+            session_token: session.clone(),
+            account_label: "me".into(),
+            issuer: "FastTrackStudio".into(),
+        };
+        server.auth.begin_two_factor_enrollment(begun).await
+    };
+    begin().await.unwrap_err();
+    assert_eq!(server.rows("auth_two_factors").await, 0);
+    let page = server.get("/account/two-factor", &session).await;
+    assert!(page.body.contains("Confirm your address first"));
+    assert!(!page.body.contains("/account/two-factor/enroll"));
+    // Somebody without any isn't sent to confirm one.
+    let guest = server.guest().await;
+    let page = server.get("/account/two-factor", &guest).await;
+    assert!(page.body.contains("this account has no address"));
+    assert!(!page.body.contains("Confirm your address first"));
+
+    server.prove(&session, me).await;
+    let page = server.get("/account/two-factor", &session).await;
+    assert!(page.body.contains("/account/two-factor/enroll"));
+    let codes = server.turn_second_factor_on(&session).await;
+    // On: it isn't begun anew, which would turn it off.
+    begin().await.unwrap_err();
+    let waits = server.log_in(me).await;
+    assert!(waits.location.starts_with("/login/two-factor"));
+    let page = server.second_factor(&waits.session, &codes[0]).await;
+    assert_eq!(page.location, "/orgs");
+
+    // The address stays while it is on.
+    let input = json!({"input": {"session_token": session, "new_email": "next@example.test"}});
+    let (status, _) = server.json("/auth/change-email", None, input.clone()).await;
+    assert_ne!(status, StatusCode::OK);
+    // Nor does an admin move it.
+    let (admin, admin_id) = server.sign_up("admin@example.test").await;
+    let role = server
+        .auth
+        .set_user_role_local_trusted(admin_id, Some("admin".into()));
+    role.await.unwrap();
+    let moving = || MigrateUserEmailRequest {
+        session_token: admin.clone(),
+        user_id,
+        new_email: "moved@example.test".into(),
+        reason: None,
+    };
+    AuthService::migrate_user_email(&server.auth, moving())
+        .await
+        .unwrap_err();
+    assert_eq!(server.email_of(&session).await.as_deref(), Some(me));
+    assert!(server.proven(&session).await);
+    let off = DisableTwoFactor {
+        session_token: session.clone(),
+        code: codes[1].clone(),
+    };
+    server.auth.disable_two_factor(off).await.unwrap();
+    let (status, why) = server.json("/auth/change-email", None, input).await;
+    assert_eq!(status, StatusCode::OK, "{why}");
+}
+
+/// Two things written into an account's metadata at once are both there.
+#[tokio::test]
+async fn what_is_written_beside_a_sign_in_stays() {
+    let server = server().await;
+    let (_, id) = server.sign_up("me@example.test").await;
+    let storage = AuthSeaOrmStorage::new(server.db.clone());
+    let mut writes = tokio::task::JoinSet::new();
+    for n in 0..12 {
+        let storage = storage.clone();
+        writes.spawn(async move {
+            let key = format!("key {n}");
+            let written = storage.set_user_metadata(id, &key, Some(json!(n)));
+            written.await.unwrap();
+        });
+    }
+    while let Some(written) = writes.join_next().await {
+        written.unwrap();
+    }
+    let user = storage.find_user_by_id(id).await.unwrap().unwrap();
+    let metadata: Value = serde_json::from_str(&user.metadata_json).unwrap();
+    for n in 0..12 {
+        assert_eq!(metadata[format!("key {n}")], n, "{metadata}");
+    }
+}
+
+/// Somebody busy adding keys and accounts, and signing in with one, while the
+/// holder of the address removes it all: nothing is left over.
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn nothing_slips_past_the_removal() {
+    let server = server().await;
+    for n in 0..8 {
+        let me = format!("me{n}@example.test");
+        let (theirs, _) = server.sign_up(&me).await;
+        server
+            .confirm(&theirs, &format!("password={PASSWORD}"))
+            .await;
+        link(&server.auth, &theirs, "github", format!("g{n}"))
+            .await
+            .unwrap();
+        let page = server.asked_by_code(&me).await;
+        let over = Arc::new(AtomicBool::new(false));
+        let busy: Vec<_> = (0..6)
+            .map(|which| {
+                let (auth, theirs) = (server.auth.clone(), theirs.clone());
+                let over = over.clone();
+                tokio::spawn(async move {
+                    let mut sessions = Vec::new();
+                    for i in 0.. {
+                        if over.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let done = match which % 3 {
+                            0 => make_key(&auth, &theirs).await,
+                            1 => link(&auth, &theirs, "google", format!("{n} {which} {i}")).await,
+                            _ => by_github(&auth, format!("g{n}"))
+                                .await
+                                .map(|session| sessions.push(session)),
+                        };
+                        if done.is_err() {
+                            break;
+                        }
+                    }
+                    sessions
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let answer = format!("ticket={}", ticket(&page));
+        let mine = server.post("/login/remove", "", &answer).await.session;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        over.store(true, Ordering::Relaxed);
+        let mut sessions = Vec::new();
+        for task in busy {
+            sessions.extend(task.await.unwrap());
+        }
+        for session in sessions {
+            // One made after the removal is a new account's.
+            let token = session.clone();
+            let whose = server.auth.current_session(CurrentSession { token }).await;
+            let email = whose.ok().and_then(|bundle| bundle.user.email);
+            assert_ne!(email.as_deref(), Some(me.as_str()), "signed in past it");
+        }
+        assert_eq!(server.has(&mine).await, [0, 0, 0], "round {n}");
+        let session_token = mine.clone();
+        let keys = server.auth.list_api_keys(ListApiKeys { session_token });
+        assert_eq!(keys.await.unwrap().len(), 0, "round {n}");
+        server.sql("delete from auth_verifications").await;
+    }
+}
+
+const ANOTHER: &str = "another long battery staple 91";
+
+/// A person at a new device: its code, approved by `session` or not.
+struct Tv {
+    device_code: String,
+    user_code: String,
+}
+
+impl Server {
+    async fn tv(&self) -> Tv {
+        let asked = CreateDeviceAuthorization {
+            client_id: "tv".into(),
+            scope: None,
+            expires_in_seconds: None,
+            interval_seconds: None,
+        };
+        let code = self.auth.create_device_authorization(asked).await.unwrap();
+        Tv {
+            device_code: code.device_code,
+            user_code: code.user_code,
+        }
+    }
+
+    async fn approve(&self, session: &str, tv: &Tv) -> bool {
+        let code = format!("user_code={}", tv.user_code);
+        let page = self.post("/auth/device/approve", session, &code).await;
+        page.body.contains("Device connected")
+    }
+
+    /// The session the device gets, if it gets one.
+    async fn signs_in_on(&self, tv: Tv) -> Option<String> {
+        let ask = PollDeviceToken {
+            device_code: tv.device_code,
+            ip_address: None,
+            user_agent: None,
+        };
+        let bundle = self.auth.poll_device_token(ask).await;
+        bundle.ok().map(|bundle| bundle.token)
+    }
+
+    async fn reset(&self, token: String) -> Result<(), AuthFlowError> {
+        let reset = CompletePasswordReset {
+            email: "me@example.test".into(),
+            token,
+            new_password: ANOTHER.into(),
+        };
+        self.auth.complete_password_reset(reset).await
+    }
+
+    async fn reset_token(&self) -> String {
+        let link = self.reset_link("me@example.test").await;
+        link.split_once("&token=").unwrap().1.to_owned()
+    }
+
+    async fn change_password(&self, session: &str) -> Result<(), AuthFlowError> {
+        let change = ChangePassword {
+            session_token: session.to_owned(),
+            current_password: PASSWORD.into(),
+            new_password: "a third long battery staple 17".into(),
+        };
+        self.auth.change_password(change).await
+    }
+
+    /// Both at once on the account `user_id`: `one` is first to wait for it
+    /// and `other` next, so what each saw before is old by its turn. `None` on
+    /// `SQLite`, which does one thing at a time.
+    async fn at_once<A, B>(
+        &self,
+        user_id: uuid::Uuid,
+        one: impl Future<Output = A>,
+        other: impl Future<Output = B>,
+    ) -> Option<(A, B)> {
+        if self.db.get_database_backend() != sea_orm::DatabaseBackend::Postgres {
+            return None;
+        }
+        let holds = self.db.begin().await.unwrap();
+        let hold = format!("select id from auth_users where id = '{user_id}' for update");
+        holds.execute_unprepared(&hold).await.unwrap();
+        let release = async {
+            self.waiting(2).await;
+            holds.commit().await.unwrap();
+        };
+        let other = async {
+            self.waiting(1).await;
+            other.await
+        };
+        let (one, other, ()) = tokio::join!(one, other, release);
+        Some((one, other))
+    }
+
+    /// Once `count` transactions wait for another in this test's database.
+    async fn waiting(&self, count: usize) {
+        let sql = "select pid from pg_stat_activity \
+                   where wait_event_type = 'Lock' and datname = current_database()";
+        let look = async {
+            let all = || Statement::from_string(sea_orm::DatabaseBackend::Postgres, sql);
+            while self.db.query_all(all()).await.unwrap().len() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        let waits = tokio::time::timeout(limit, look).await;
+        waits.unwrap_or_else(|_| panic!("fewer than {count} wait for the account"));
+    }
+}
+
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn a_devices_code_is_worth_nothing_once_the_account_was_cleared() {
+    for how in ["nothing", "remove", "reset", "new password"] {
+        let server = server().await;
+        let (session, _) = server.sign_up("me@example.test").await;
+        let tv = server.tv().await;
+        assert!(server.approve(&session, &tv).await);
+        match how {
+            "remove" => {
+                // As `remove_what_is_there`, with the device's code left alone.
+                let send = SendMagicLink {
+                    email: "me@example.test".into(),
+                    callback_url: None,
+                };
+                let link = server.auth.send_magic_link(send).await.unwrap().token;
+                let link = format!("/login/magic?email=me@example.test&token={link}");
+                let answer = format!("ticket={}", ticket(&server.get(&link, "").await));
+                let mine = server.post("/login/remove", "", &answer).await.session;
+                assert!(server.stands(&mine).await);
+            }
+            "reset" => {
+                let token = server.reset_token().await;
+                server.reset(token).await.unwrap();
+            }
+            "new password" => server.change_password(&session).await.unwrap(),
+            _ => {}
+        }
+        let signed_in = server.signs_in_on(tv).await;
+        assert_eq!(signed_in.is_some(), how == "nothing", "{how}");
+        // Nor does what was ended approve another.
+        let late = server.tv().await;
+        assert_eq!(server.approve(&session, &late).await, how == "nothing");
+        assert_eq!(server.signs_in_on(late).await.is_some(), how == "nothing");
+    }
+}
+
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn a_device_approved_beside_a_reset_gets_nothing() {
+    for approve_first in [true, false] {
+        let server = server().await;
+        let (session, id) = server.sign_up("me@example.test").await;
+        let (tv, token) = (server.tv().await, server.reset_token().await);
+        let approve = server.approve(&session, &tv);
+        let reset = server.reset(token);
+        let done = if approve_first {
+            server.at_once(id, approve, reset).await
+        } else {
+            let done = server.at_once(id, reset, approve).await;
+            done.map(|(reset, approved)| (approved, reset))
+        };
+        let Some((approved, reset)) = done else {
+            return;
+        };
+        reset.unwrap();
+        assert_eq!(approved, approve_first);
+        assert_eq!(server.signs_in_on(tv).await, None);
+    }
+}
+
+/// The new password of a reset stands, whoever changes it at that moment.
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn a_password_changed_beside_a_reset_does_not_replace_the_new_one() {
+    for change_first in [true, false] {
+        let server = server().await;
+        let (session, id) = server.sign_up("me@example.test").await;
+        let token = server.reset_token().await;
+        let change = server.change_password(&session);
+        let reset = server.reset(token);
+        let done = if change_first {
+            server.at_once(id, change, reset).await
+        } else {
+            let done = server.at_once(id, reset, change).await;
+            done.map(|(reset, changed)| (changed, reset))
+        };
+        let Some((changed, reset)) = done else {
+            return;
+        };
+        reset.unwrap();
+        assert_eq!(changed.is_ok(), change_first);
+        assert_eq!(server.signs_in(ANOTHER).await, StatusCode::OK);
+        for old in [PASSWORD, "a third long battery staple 17"] {
+            assert_eq!(server.signs_in(old).await, StatusCode::UNAUTHORIZED);
+        }
+        assert!(!server.stands(&session).await);
+    }
+}
+
+/// A reset proves the address when nothing else is there, and says so of the
+/// account as it is then.
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn what_is_added_beside_a_reset_never_stays_on_a_proven_account() {
+    for link_first in [true, false] {
+        let server = server().await;
+        let (session, id) = server.sign_up("me@example.test").await;
+        let token = server.reset_token().await;
+        let add = link(&server.auth, &session, "github", "theirs".into());
+        let reset = server.reset(token);
+        let done = if link_first {
+            server.at_once(id, add, reset).await
+        } else {
+            let done = server.at_once(id, reset, add).await;
+            done.map(|(reset, added)| (added, reset))
+        };
+        let Some((added, reset)) = done else {
+            return;
+        };
+        reset.unwrap();
+        assert_eq!(added.is_ok(), link_first);
+        let mine = SignInEmailPassword {
+            email: "me@example.test".into(),
+            password: ANOTHER.into(),
+            ip_address: None,
+            user_agent: None,
+        };
+        let mine = server.auth.sign_in_email_password(mine).await.unwrap();
+        assert_eq!(server.proven(&mine.token).await, !link_first);
+        assert_eq!(
+            server.has(&mine.token).await[0],
+            1 + usize::from(link_first)
+        );
+    }
+}
+
+/// Signing in, and what is added, beside the account being deleted: neither
+/// waits for the other for good, and nothing is left.
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn an_account_deleted_beside_what_is_added_leaves_nothing() {
+    for add_first in [true, false] {
+        let server = server().await;
+        let (session, id) = server.sign_up("me@example.test").await;
+        let storage = AuthSeaOrmStorage::new(server.db.clone());
+        let add = link(&server.auth, &session, "github", "mine".into());
+        let delete = storage.delete_user_by_id(id);
+        let done = if add_first {
+            server.at_once(id, add, delete).await
+        } else {
+            let done = server.at_once(id, delete, add).await;
+            done.map(|(deleted, added)| (added, deleted))
+        };
+        let Some((added, deleted)) = done else {
+            return;
+        };
+        deleted.unwrap();
+        assert_eq!(added.is_ok(), add_first, "{added:?}");
+        assert!(!matches!(added, Err(AuthFlowError::Internal(_))));
+        for table in ["auth_users", "auth_accounts", "auth_sessions"] {
+            assert_eq!(server.rows(table).await, 0, "{table}");
+        }
+    }
+}
+
+async fn make_key(auth: &Engine, session: &str) -> Result<(), AuthFlowError> {
+    let key = auth.create_api_key(CreateApiKey {
+        session_token: session.to_owned(),
+        name: None,
+        expires_at: None,
+        permissions_json: None,
+        rate_limit_time_window: None,
+        rate_limit_max: None,
+        metadata_json: None,
+    });
+    key.await.map(|_| ())
+}
+
+async fn link(
+    auth: &Engine,
+    session: &str,
+    provider: &str,
+    account_id: String,
+) -> Result<(), AuthFlowError> {
+    let linked = auth.link_oauth_account(LinkOAuthAccount {
+        session_token: session.to_owned(),
+        provider_id: provider.into(),
+        account_id,
+        access_token_ciphertext: None,
+        refresh_token_ciphertext: None,
+        id_token_ciphertext: None,
+        scope: None,
+    });
+    linked.await
+}
+
+async fn by_github(auth: &Engine, account_id: String) -> Result<String, AuthFlowError> {
+    let signed_in = auth.sign_in_oauth_account(SignInOAuthAccount {
+        provider_id: "github".into(),
+        account_id,
+        email: None,
+        email_verified: false,
+        name: None,
+        image: None,
+        ip_address: None,
+        user_agent: None,
+    });
+    signed_in.await.map(|bundle| bundle.token)
 }

@@ -175,6 +175,9 @@ where
                 },
                 &return_to,
             ),
+            _ if let Some(ticket) = &result.asked => {
+                crate::first_proof::ask(&state, ticket, &return_to, None).await
+            }
             // A verified code that produced no session is a
             // configuration this page cannot finish; sending somebody
             // back to a form that will do the same thing is kinder than
@@ -274,16 +277,22 @@ where
         })
         .await
     {
-        Ok(verified) => signed_in(
-            &state.cookie,
-            &headers,
-            &AuthSessionBundle {
-                user: verified.user,
-                session: verified.session,
-                token: verified.token,
-            },
-            &return_to,
-        ),
+        Ok(verified) => match (verified.session, verified.token, verified.asked) {
+            (Some(session), Some(token), _) => signed_in(
+                &state.cookie,
+                &headers,
+                &AuthSessionBundle {
+                    user: verified.user,
+                    session,
+                    token,
+                },
+                &return_to,
+            ),
+            (_, _, Some(ticket)) => {
+                crate::first_proof::ask(&state, &ticket, &return_to, None).await
+            }
+            _ => expired(&return_to),
+        },
         // One page for every failure: used already, expired, tampered
         // with, or never valid. Naming which would tell somebody
         // holding a guessed token that it had once been real.
@@ -315,7 +324,7 @@ fn back_to_code(email: &str, return_to: &str, message: &str) -> Response {
 ///
 /// 303 so the browser switches to GET: a refresh on the destination
 /// must not re-submit the code.
-fn signed_in(
+pub(crate) fn signed_in(
     cookie: &AuthCookieConfig,
     headers: &HeaderMap,
     bundle: &AuthSessionBundle,
@@ -374,7 +383,7 @@ pub fn remember_signed_in(
     crate::multi_session::remember(response, cookie, headers, &bundle.token);
 }
 
-fn expired(return_to: &str) -> Response {
+pub(crate) fn expired(return_to: &str) -> Response {
     document(
         "Link expired",
         rsx! {
@@ -383,7 +392,7 @@ fn expired(return_to: &str) -> Response {
     )
 }
 
-fn user_agent(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn user_agent(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())

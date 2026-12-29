@@ -38,6 +38,11 @@ r[auth.sessions.signout-idempotence]
 `sign_out` for an unknown, expired, or already inactive token MUST NOT
 reveal token existence.
 
+r[auth.sessions.signout-renewed]
+`sign_out` with a token that was refreshed MUST also end the session that took
+its place, and what took the place of that one: whoever signs out may not have
+got the answer.
+
 r[auth.sessions.refresh]
 `refresh_session` with a valid, active, unexpired token MUST issue a
 fresh session for the same user with a new expiry, preserving the
@@ -47,7 +52,14 @@ impersonation, active organization).
 r[auth.sessions.refresh-rotation]
 `refresh_session` MUST rotate the token: the replacement session gets a
 new token, and the refreshed session MUST be deactivated so its token
-cannot be used again.
+cannot be used again, except as `auth.sessions.refresh-repeat` says.
+
+r[auth.sessions.refresh-repeat]
+A token that was refreshed, presented to `refresh_session` again within two
+minutes, MUST be answered with the same replacement session and token: two
+windows of one app refresh at the same moment, or an answer is lost and the
+app asks again. It MUST be refused once that replacement was ended, renewed or
+ran out, and MUST NOT make another session or be good for any other call.
 
 r[auth.sessions.refresh-invalid]
 `refresh_session` with an unknown, expired, or inactive token MUST fail

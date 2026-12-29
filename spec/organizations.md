@@ -28,7 +28,8 @@ r[auth.org.invite-address]
 Invitations MUST be listed for, and accepted by, an account with the invited
 address only once that address is proven. An invitation's own link lets its
 holder in without that, and MUST NOT count as proof of an address: whoever made
-the invitation has it too.
+the invitation has it too. Declining takes the same: the proven address, or
+the link.
 
 r[auth.org.invite-status]
 Invitation acceptance, rejection, and cancellation MUST update

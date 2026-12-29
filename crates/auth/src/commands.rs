@@ -168,6 +168,8 @@ pub struct RequestEmailVerification {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyEmail {
+    /// Whoever opened the link, signed in to that account.
+    pub session_token: String,
     pub user_id: Uuid,
     pub token: String,
 }
@@ -303,6 +305,9 @@ pub struct EmailOtpVerification {
     pub user: auth_proto::AuthUser,
     pub session: Option<auth_proto::AuthSession>,
     pub token: Option<String>,
+    /// Nobody is signed in yet: the ticket for [`crate::first_proof`]'s
+    /// question.
+    pub asked: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,9 +336,11 @@ pub struct VerifyMagicLink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MagicLinkVerification {
     pub user: auth_proto::AuthUser,
-    pub session: auth_proto::AuthSession,
-    pub token: String,
+    pub session: Option<auth_proto::AuthSession>,
+    pub token: Option<String>,
     pub redirect_url: String,
+    /// As [`EmailOtpVerification::asked`].
+    pub asked: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1161,6 +1168,13 @@ pub struct ListMyInvitations {
 /// rather than by the emailed token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimInvitation {
+    pub session_token: String,
+    pub invitation_id: Uuid,
+}
+
+/// Decline an invitation addressed to you, proven as [`ClaimInvitation`] is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclineInvitation {
     pub session_token: String,
     pub invitation_id: Uuid,
 }

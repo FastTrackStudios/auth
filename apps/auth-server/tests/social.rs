@@ -61,6 +61,7 @@ fn test_config() -> ServerConfig {
             rotate_refresh_tokens: false,
             disabled: false,
             issue_sessions: false,
+            device_apps: Vec::new(),
         }],
         ..ServerConfig::local()
     }
