@@ -407,7 +407,9 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
     async fn deactivate_session_by_token_hash(&self, token_hash: &str)
     -> Result<(), AuthFlowError>;
 
-    async fn deactivate_session_by_id(&self, session_id: uuid::Uuid) -> Result<(), AuthFlowError>;
+    /// Whether it was still on.
+    async fn deactivate_session_by_id(&self, session_id: uuid::Uuid)
+    -> Result<bool, AuthFlowError>;
 
     /// `new` takes the place of the session `from`: its login's record and
     /// the app devices it introduced are the new one's now. In one step, which

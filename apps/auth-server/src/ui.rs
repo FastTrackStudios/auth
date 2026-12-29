@@ -66,11 +66,9 @@ where
     S: AuthStorage + Clone + Send + Sync + 'static,
 {
     let base_url = state.auth.config.base_url.clone();
-    let sign_in = Router::new()
+    let pages = Router::new()
         .route("/login", get(login_page::<S>).post(login_submit::<S>))
         .route("/sign-up", get(sign_up_page::<S>).post(sign_up_submit::<S>))
-        .with_state(state.clone());
-    Router::new()
         // Password reset. These did not exist at all before there was a
         // mailer: the engine could mint a reset token and the server had
         // nowhere to send it, so a forgotten password meant an operator
@@ -95,8 +93,8 @@ where
         // and the buttons to link or unlink them.
         .route("/account", get(account_page::<S>))
         .route("/account/unlink", axum::routing::post(account_unlink::<S>))
-        .with_state(state)
-        .merge(auth_ui::own_pages::from_own_pages(sign_in, &base_url))
+        .with_state(state);
+    auth_ui::own_pages::from_own_pages(pages, &base_url)
 }
 
 // ── Account page ─────────────────────────────────────────────────────

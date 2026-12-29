@@ -193,6 +193,26 @@ impl Mailer {
             .await;
     }
 
+    /// That an administrator turned the account's second factor off.
+    pub async fn send_second_factor_off(&self, to: &str) {
+        let page = self.link("/account/two-factor");
+        let body = format!(
+            "An administrator turned off two-factor for your FastTrackStudio \
+             account. Your password alone signs you in now. You can turn it \
+             on again here:\n\n\
+             {page}\n\n\
+             If you did not ask for this, change your password and turn \
+             two-factor on again.\n"
+        );
+        let _ = self
+            .send(
+                to,
+                "Two-factor is off for your FastTrackStudio account",
+                body,
+            )
+            .await;
+    }
+
     pub async fn send_password_reset(&self, to: &str, token: &str) {
         let link = self.link(&format!(
             "/reset-password?email={}&token={}",
@@ -232,6 +252,10 @@ impl auth_ui::mailer::LoginMailer for Mailer {
 
     async fn send_login_code(&self, to: &str, code: &str) {
         Self::send_login_code(self, to, code).await;
+    }
+
+    async fn send_second_factor_off(&self, to: &str) {
+        Self::send_second_factor_off(self, to).await;
     }
 }
 

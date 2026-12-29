@@ -82,6 +82,10 @@ An authenticated caller MUST be able to revoke one of their own sessions
 by session id and MUST NOT revoke another user's session through this
 command.
 
+r[auth.sessions.revoke-renewed]
+Whoever revokes a session that is over, or was renewed and goes on under
+another id, MUST be told so.
+
 r[auth.sessions.revoke-other]
 An authenticated caller MUST be able to revoke all of their other
 sessions while preserving the current session.

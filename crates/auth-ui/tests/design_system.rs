@@ -112,6 +112,7 @@ async fn the_rail_navigates_with_anchors_and_marks_the_current_page() {
         email: "ada@local.test".into(),
         is_admin: true,
         is_guest: false,
+        is_somebody_else: false,
         orgs: vec![NavOrg {
             id: "acme".into(),
             name: "Acme Records".into(),

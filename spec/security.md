@@ -29,6 +29,10 @@ as a program's does, MUST be answered as before.
 r[auth.security.admin-forms]
 The forms of the admin pages MUST refuse such a post in the same way.
 
+r[auth.security.own-forms]
+So MUST every other form of this server's pages. What an app or a provider
+sends (`/oauth2/...`, `/auth/...` calls and callbacks) isn't a form of a page.
+
 r[auth.security.audit]
 The production hardening audit MUST map identified threats to concrete
 controls and evidence.

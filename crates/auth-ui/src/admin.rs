@@ -96,7 +96,7 @@ where
     };
     let now = state.auth.current_session(now).await;
     if now.is_ok_and(|now| now.session.impersonated_by.is_some()) {
-        return as_somebody_else();
+        return as_somebody_else("Users", "Go back to your own account to manage people.");
     }
     // The gate is here rather than on the router so a demotion takes
     // effect on the next click.
@@ -210,7 +210,13 @@ where
         })
         .await
     {
-        Ok(()) => flash_to(PATH, &Flash::Ok("Second factor turned off.".into())),
+        Ok(()) => {
+            let person = state.auth.storage.find_user_by_id(form.user_id).await;
+            if let Some(address) = person.ok().flatten().and_then(|it| it.email) {
+                state.mailer.send_second_factor_off(&address).await;
+            }
+            flash_to(PATH, &Flash::Ok("Second factor turned off.".into()))
+        }
         Err(error) => flash_to(PATH, &Flash::Error(message(&error))),
     }
 }
@@ -439,24 +445,40 @@ fn forbidden() -> Response {
         .into_response()
 }
 
-/// What an operator who is signed in as somebody else finds here: the way
-/// back.
-fn as_somebody_else() -> Response {
-    let page = document(
-        "Users",
+/// What an operator who is signed in as somebody else finds on a page that
+/// takes their own account: the way back, and `why` to take it.
+pub(crate) fn as_somebody_else(title: &str, why: &str) -> Response {
+    let why = why.to_owned();
+    document(
+        title,
         rsx! {
             h1 { "{impersonation_notice()}" }
-            p { class: "sub", "Go back to your own account to manage people." }
-            form { method: "post", action: "/admin/stop-impersonating",
-                button { r#type: "submit", "Stop impersonating" }
-            }
+            p { class: "sub", "{why}" }
+            StopForm {}
         },
-    );
-    page.into_response()
+    )
 }
 
-/// The banner every page would show while impersonating, if the host
-/// app renders it. Exposed so an embedder can use the same wording.
+/// The banner on every settings page while impersonating.
+// r[impl auth.admin.way-back]
+#[component]
+pub(crate) fn WayBack() -> Element {
+    rsx! {
+        p { class: "sub", "{impersonation_notice()}" }
+        StopForm {}
+    }
+}
+
+#[component]
+fn StopForm() -> Element {
+    rsx! {
+        form { method: "post", action: "/admin/stop-impersonating",
+            button { r#type: "submit", "Stop impersonating" }
+        }
+    }
+}
+
+/// What the banner says. Exposed so an embedder can use the same wording.
 #[must_use]
 pub const fn impersonation_notice() -> &'static str {
     "You are signed in as someone else."
@@ -538,6 +560,9 @@ fn UsersView(rows: Vec<UserRow>, total: usize, offset: usize, flash: Option<Flas
                                 form { method: "post", action: "{PATH}/second-factor-off", class: "inline",
                                     input { r#type: "hidden", name: "user_id", value: "{row.id}" }
                                     button { r#type: "submit", class: "link", "Turn 2FA off" }
+                                    span { class: "handle",
+                                        "Their password alone signs them in then, so be sure who is asking. They are told by mail."
+                                    }
                                 }
                             }
                             if !row.is_you {

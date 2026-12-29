@@ -276,6 +276,12 @@ impl Server {
     /// A session of its own, for a fresh token of `session`'s, as an app
     /// with sessions of its own trades for one.
     async fn trade(&self, session: &str) -> String {
+        let (status, answer) = self.asks_to_trade(session).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["access_token"].as_str().unwrap().to_owned()
+    }
+
+    async fn asks_to_trade(&self, session: &str) -> (StatusCode, Value) {
         let token = self.access_token(session, "suite").await;
         let body = format!(
             "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=suite\
@@ -289,8 +295,23 @@ impl Server {
             .body(Body::from(body))
             .unwrap();
         let (status, answer, _) = self.send(request).await;
-        assert_eq!(status, StatusCode::OK, "{answer}");
-        answer["access_token"].as_str().unwrap().to_owned()
+        (status, answer)
+    }
+
+    /// The session of an admin who is signed in as `person`.
+    async fn posing_as(&self, person: &Login) -> String {
+        let admin = self.login("admin@example.test", true).await;
+        self.sql("update auth_users set role = 'admin' where email = 'admin@example.test'")
+            .await;
+        let token = person.session.clone();
+        let user = self.auth.current_session(CurrentSession { token }).await;
+        let posing = self.auth.impersonate_user(ImpersonateUser {
+            session_token: admin.session,
+            user_id: user.unwrap().user.id,
+            ip_address: None,
+            user_agent: None,
+        });
+        posing.await.unwrap().token
     }
 
     async fn refresh(&self, session: &str) -> String {
@@ -794,27 +815,27 @@ async fn an_account_without_an_address_has_no_devices() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// r[verify auth.oidc.own-session]
+#[tokio::test]
+async fn a_session_is_traded_for_in_the_persons_own() {
+    let server = server().await;
+    let person = server.login("me@example.test", true).await;
+    let posing = server.posing_as(&person).await;
+    let (status, answer) = server.asks_to_trade(&posing).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"], "permission_denied", "{answer}");
+    let (status, _) = server.asks_to_trade(&server.refresh(&posing).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    server.trade(&person.session).await;
+}
+
 #[tokio::test]
 async fn a_session_that_is_no_login_introduces_nothing() {
     let server = server().await;
     let person = server.login("me@example.test", true).await;
-    let admin = server.login("admin@example.test", true).await;
+    let posing = server.posing_as(&person).await;
     server
-        .sql("update auth_users set role = 'admin' where email = 'admin@example.test'")
-        .await;
-    let users = server.auth.current_session(CurrentSession {
-        token: person.session.clone(),
-    });
-    let user_id = users.await.unwrap().user.id;
-
-    let posing = server.auth.impersonate_user(ImpersonateUser {
-        session_token: admin.session,
-        user_id,
-        ip_address: None,
-        user_agent: None,
-    });
-    server
-        .introduces_nothing(&posing.await.unwrap().token, 1, "an admin as somebody")
+        .introduces_nothing(&posing, 1, "an admin as somebody")
         .await;
 
     let anonymous = server.auth.sign_in_anonymous(SignInAnonymous {

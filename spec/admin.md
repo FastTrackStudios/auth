@@ -27,7 +27,12 @@ account without storing the raw password.
 
 r[auth.admin.disable-two-factor]
 An admin MUST be able to turn off the second factor of another user, and MUST
-NOT turn off their own this way. It MUST change nothing else of the account.
+NOT turn off their own this way. It MUST change nothing else of the account,
+and the person MUST be told by mail.
+
+r[auth.admin.disable-two-factor-operator]
+Whoever runs the server MUST be able to do the same without the mail and with
+no admin session, as with a password. It MUST NOT be a call of the server.
 
 r[auth.admin.ban]
 Banning a user MUST prevent new sign-ins while the ban is active.
@@ -56,6 +61,10 @@ Admin impersonation MUST create a distinguishable session with
 
 r[auth.admin.stop-impersonating]
 Stopping impersonation MUST deactivate the current impersonated session.
+
+r[auth.admin.way-back]
+While a session impersonates somebody, every settings page MUST say so and
+offer to stop.
 
 r[auth.admin.remove-user]
 Admin user removal MUST delete the targeted user and revoke or remove

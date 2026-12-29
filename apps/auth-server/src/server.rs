@@ -101,6 +101,22 @@ async fn connect(url: &str) -> Result<DatabaseConnection, sea_orm::DbErr> {
     sea_orm::Database::connect(options).await
 }
 
+/// Turn off the second factor of the account at `address`: for an admin who
+/// has lost theirs with no other admin there. Whoever can run this has the
+/// server's settings and database already.
+///
+/// # Errors
+///
+/// When the database can't be reached, or nobody has that address.
+pub async fn second_factor_off(config: &ServerConfig, address: &str) -> eyre::Result<()> {
+    let db = connect(&config.database_url).await?;
+    let auth = build_engine(config, AuthSeaOrmStorage::new(db))?;
+    let person = auth.storage.find_user_by_email(address).await?;
+    let person = person.ok_or_else(|| eyre::eyre!("nobody here has the address {address}"))?;
+    auth.disable_two_factor_local_trusted(person.id).await?;
+    Ok(())
+}
+
 /// Connect, migrate, and assemble everything from a [`ServerConfig`].
 pub async fn build(config: &ServerConfig) -> eyre::Result<AuthServer> {
     // The dev stack's auto sign-in, refused before anything opens: a

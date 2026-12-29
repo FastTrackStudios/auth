@@ -1,5 +1,4 @@
-//! A form that signs somebody in, and an admin's, is posted from this
-//! server's own pages.
+//! A form is posted from this server's own pages.
 //!
 //! The browser says where a post comes from: `Sec-Fetch-Site`, or `Origin`
 //! in one that doesn't know it yet. A program says neither, and is answered
@@ -20,6 +19,7 @@ use crate::page::document;
 /// `base_url` only.
 // r[impl auth.security.sign-in-forms]
 // r[impl auth.security.admin-forms]
+// r[impl auth.security.own-forms]
 pub fn from_own_pages(routes: Router, base_url: &str) -> Router {
     routes.route_layer(from_fn_with_state(Arc::from(base_url), own_pages_only))
 }

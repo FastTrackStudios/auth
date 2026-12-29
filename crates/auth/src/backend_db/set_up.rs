@@ -167,6 +167,10 @@ pub(super) async fn sign_in(
         Because::Way(way) => (held.has(way).await?, AuthFlowError::InvalidCredentials),
         Because::SignedIn { session, .. } => {
             let from = held.session(*session).await?;
+            // r[impl auth.oidc.own-session]
+            if from.as_ref().is_some_and(|it| it.impersonated_by.is_some()) {
+                return Err(AuthFlowError::PermissionDenied.into());
+            }
             (from.is_some(), AuthFlowError::SessionExpired)
         }
         Because::Admin(session) => {

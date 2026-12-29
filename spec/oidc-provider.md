@@ -32,6 +32,10 @@ r[auth.oidc.token]
 The token endpoint MUST exchange a valid authorization code for bearer
 access and ID tokens and MUST bind the ID token audience to the client.
 
+r[auth.oidc.own-session]
+A token MUST be traded for a session only when the session it came from is the
+person's own, not one that impersonates them.
+
 r[auth.oidc.refresh-token]
 The token endpoint MUST issue refresh tokens only for `offline_access` and
 MUST accept valid refresh tokens for access and ID token renewal.

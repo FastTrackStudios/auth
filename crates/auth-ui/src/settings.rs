@@ -49,6 +49,8 @@ pub struct Nav {
     pub email: String,
     pub is_admin: bool,
     pub is_guest: bool,
+    /// Whether an administrator is signed in as this person.
+    pub is_somebody_else: bool,
     pub orgs: Vec<NavOrg>,
 }
 
@@ -97,6 +99,7 @@ impl Nav {
             email: session.user.email.clone().unwrap_or_default(),
             is_admin: session.user.role.as_deref() == Some("admin"),
             is_guest: crate::guest::is_guest(&session.user),
+            is_somebody_else: session.session.impersonated_by.is_some(),
             orgs: orgs
                 .into_iter()
                 .map(|bundle| NavOrg {
@@ -173,6 +176,9 @@ fn shell(
                 // a page-wide lookup matches twice.
                 main { class: "min-w-0 flex-1 px-5 py-10 sm:px-8 lg:px-12",
                     div { class: "mx-auto flex w-full max-w-3xl flex-col gap-8",
+                        if nav.is_somebody_else {
+                            section { class: "panel", crate::admin::WayBack {} }
+                        }
                         header { class: "flex flex-col gap-1",
                             h1 { class: "text-2xl font-semibold tracking-tight", "{heading}" }
                             if !blurb.is_empty() {
