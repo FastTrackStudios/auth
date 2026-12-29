@@ -402,11 +402,15 @@ where
         })
         .await
     {
-        Ok(()) => notice(
-            "Password changed",
-            "You were signed out everywhere. Sign in with your new password.",
-            &return_to,
-        ),
+        Ok(()) => {
+            let left = state.auth.ways_a_reset_leaves(&form.email).await;
+            notice_with(
+                "Password changed",
+                "You were signed out everywhere. Sign in with your new password.",
+                &return_to,
+                still_work(left.unwrap_or_default()),
+            )
+        }
         // A used or expired link is the common case, not an attack, so it
         // says so plainly instead of failing blank.
         Err(_) => Html(render_with_reset(
@@ -461,11 +465,33 @@ where
 
 /// A plain outcome page in the same shell as the forms.
 fn notice(title: &str, message: &str, return_to: &str) -> Response {
+    notice_with(title, message, return_to, Vec::new())
+}
+
+/// What a new password leaves working, each with the page to review it on.
+fn still_work((keys, agents): (usize, usize)) -> Vec<(&'static str, &'static str)> {
+    let mut lines = Vec::new();
+    if keys > 0 {
+        lines.push(("Your API keys still work.", "/account/api-keys"));
+    }
+    if agents > 0 {
+        lines.push(("Your linked agents still work.", "/orgs"));
+    }
+    lines
+}
+
+fn notice_with(
+    title: &str,
+    message: &str,
+    return_to: &str,
+    review: Vec<(&'static str, &'static str)>,
+) -> Response {
     let body = dioxus_ssr::render_element(rsx! {
         Notice {
             title: title.to_owned(),
             message: message.to_owned(),
             return_to: return_to.to_owned(),
+            review,
         }
     });
     Html(format!("<!doctype html>\n<html lang=\"en\">{body}</html>")).into_response()
@@ -873,7 +899,12 @@ fn render_full(
 /// The outcome pages — confirmed, link expired, check your email. Same
 /// shell as the forms so the flow does not visibly change hands.
 #[component]
-fn Notice(title: String, message: String, return_to: String) -> Element {
+fn Notice(
+    title: String,
+    message: String,
+    return_to: String,
+    review: Vec<(&'static str, &'static str)>,
+) -> Element {
     rsx! {
         head {
             meta { charset: "utf-8" }
@@ -885,6 +916,12 @@ fn Notice(title: String, message: String, return_to: String) -> Element {
             Shell {
                 h1 { "{title}" }
                 p { class: "sub", "{message}" }
+                for (what, page) in review {
+                    p { class: "sub",
+                        "{what} "
+                        a { href: "/login?return_to={page}", "Review them" }
+                    }
+                }
                 p { class: "alt",
                     a { href: "/login?return_to={return_to}", "Go to sign in" }
                 }

@@ -890,6 +890,17 @@ pub struct CreateApiKey {
     pub metadata_json: Option<String>,
 }
 
+/// An API key to make for an account, by the program the engine runs in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewApiKey {
+    pub name: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub permissions_json: Option<String>,
+    pub rate_limit_time_window: Option<i64>,
+    pub rate_limit_max: Option<i64>,
+    pub metadata_json: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListApiKeys {
     pub session_token: String,

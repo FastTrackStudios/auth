@@ -568,7 +568,7 @@ pub mod api_keys {
 
     use crate::{
         ApiKeyBundle, ArchitectAuth, AuthStorage, AuthenticateApiKey, AuthorizeApiKey,
-        CreateApiKey, DeleteApiKey, GetApiKey, ListApiKeys, RevokeApiKey, UpdateApiKey,
+        CreateApiKey, DeleteApiKey, GetApiKey, ListApiKeys, NewApiKey, RevokeApiKey, UpdateApiKey,
         VerifyApiKey,
         commands::CurrentSession,
         crypto::{generate_token, hash_token},
@@ -588,13 +588,50 @@ pub mod api_keys {
             input: CreateApiKey,
         ) -> Result<ApiKeyBundle, AuthFlowError> {
             self.require_confirmed(&input.session_token).await?;
-            validate_json(input.permissions_json.as_deref(), "permissions_json")?;
-            validate_json(input.metadata_json.as_deref(), "metadata_json")?;
             let session = self
                 .current_session(CurrentSession {
                     token: input.session_token,
                 })
                 .await?;
+            let key = NewApiKey {
+                name: input.name,
+                expires_at: input.expires_at,
+                permissions_json: input.permissions_json,
+                rate_limit_time_window: input.rate_limit_time_window,
+                rate_limit_max: input.rate_limit_max,
+                metadata_json: input.metadata_json,
+            };
+            self.issue_api_key(session.user, key).await
+        }
+
+        // r[impl auth.apikey.local-trusted]
+        /// Make a key for `user_id` without a session: for a server that
+        /// runs this engine itself and makes a key for an account of its
+        /// own, such as a bot's.
+        ///
+        /// Whoever calls it is trusted, so it is NOT a call of any service
+        /// and must not become one: a person makes their key with
+        /// [`Self::create_api_key`], which asks that it is still them.
+        pub async fn create_api_key_local_trusted(
+            &self,
+            user_id: uuid::Uuid,
+            input: NewApiKey,
+        ) -> Result<ApiKeyBundle, AuthFlowError> {
+            let user = self
+                .storage
+                .find_user_by_id(user_id)
+                .await?
+                .ok_or(AuthFlowError::InvalidCredentials)?;
+            self.issue_api_key(user, input).await
+        }
+
+        async fn issue_api_key(
+            &self,
+            user: auth_proto::AuthUser,
+            input: NewApiKey,
+        ) -> Result<ApiKeyBundle, AuthFlowError> {
+            validate_json(input.permissions_json.as_deref(), "permissions_json")?;
+            validate_json(input.metadata_json.as_deref(), "metadata_json")?;
             let token = generate_token().map_err(|err| AuthFlowError::Internal(err.to_string()))?;
             let key = format!("ak_{token}");
             let prefix = key.chars().take(12).collect::<String>();
@@ -606,7 +643,7 @@ pub mod api_keys {
                     name: input.name,
                     prefix: Some(prefix),
                     key_hash,
-                    user_id: session.user.id,
+                    user_id: user.id,
                     enabled: true,
                     rate_limit_enabled,
                     rate_limit_time_window: input.rate_limit_time_window,
@@ -618,11 +655,26 @@ pub mod api_keys {
                     metadata_json: input.metadata_json,
                 })
                 .await?;
-            Ok(ApiKeyBundle {
-                api_key,
-                user: session.user,
-                key,
-            })
+            Ok(ApiKeyBundle { api_key, user, key })
+        }
+
+        /// How many API keys of the account at `email` can be used, and how
+        /// many agents it has linked: the ways in that a new password
+        /// leaves as they were.
+        pub async fn ways_a_reset_leaves(
+            &self,
+            email: &str,
+        ) -> Result<(usize, usize), AuthFlowError> {
+            let Some(user) = self.find_user_by_email(email).await? else {
+                return Ok((0, 0));
+            };
+            let now = Utc::now();
+            let keys = self.storage.list_api_keys_by_user_id(user.id).await?;
+            let usable = keys
+                .iter()
+                .filter(|key| key.enabled && key.expires_at.is_none_or(|at| at > now));
+            let agents = self.storage.list_agent_links_for_owner(user.id).await?;
+            Ok((usable.count(), agents.len()))
         }
 
         // r[impl auth.apikey.list]

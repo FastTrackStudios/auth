@@ -54,6 +54,10 @@ command.
 r[auth.apikey.revoke]
 Revoking an API key MUST make it unusable for future authentication.
 
+r[auth.apikey.local-trusted]
+A program that runs the engine itself MAY make a key for an account without
+a session. That MUST NOT be reachable over any transport.
+
 r[auth.apikey.plugin-descriptor]
 API key behavior MUST be represented by an Architect auth plugin
 descriptor with a stable id, upstream parity target, dependencies, and
