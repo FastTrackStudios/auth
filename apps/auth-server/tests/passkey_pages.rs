@@ -27,14 +27,16 @@ use tower::ServiceExt;
 use webauthn_authenticator_rs::WebauthnAuthenticator;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
-const ORIGIN: &str = "http://localhost:8080";
+/// A real domain, as it is deployed: `localhost` is lenient about ports and
+/// schemes, so it hides a wrong origin.
+const ORIGIN: &str = "https://auth.example.test";
 
 fn test_config() -> ServerConfig {
     ServerConfig {
         bind_addr: "127.0.0.1:0".into(),
         base_url: ORIGIN.into(),
         session_ttl_seconds: 3600,
-        passkey_rp_id: Some("localhost".into()),
+        passkey_rp_id: Some("auth.example.test".into()),
         ..ServerConfig::local()
     }
 }
