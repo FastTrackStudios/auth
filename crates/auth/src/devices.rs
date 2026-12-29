@@ -15,7 +15,7 @@ use auth_proto::{
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::storage::SetUp;
+use crate::storage::{By, SetUp};
 use crate::{ArchitectAuth, AuthStorage, CurrentSession};
 
 const NAME_MAX: usize = 80;
@@ -182,7 +182,7 @@ where
             last_seen_at: now,
         };
         self.storage
-            .set_up(bundle.session.id, SetUp::Computer(device, org))
+            .set_up(By::Session(bundle.session.id), SetUp::Computer(device, org))
             .await?;
         self.directory_for(user.id).await
     }

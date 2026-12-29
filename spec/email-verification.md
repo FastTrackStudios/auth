@@ -53,11 +53,17 @@ password reset says what else is there and takes the same answer.
 
 r[auth.verify.ways-in-take-turns]
 Whatever changes how to get into an account (a linked account, a password, a
-passkey, an API key, an agent, a second factor, an address, a number, a computer)
-MUST look at the session it is done with, and write, while it holds the account;
-so must whatever ends the account's sessions. A sign-in MUST look again, the
-same way, that what it used is still the account's, and else MUST end its
-session.
+passkey, an API key, an agent, a second factor, an address, a number, a computer,
+a yes to a device's code) MUST look at who asks for it, and write, while it holds
+the account; so must whatever ends the account's sessions. A session MUST be made
+the same way, with a look that what it is made for still holds: the way its
+person came in is still the account's, the session it comes from stands, the
+device's code is still approved.
+
+r[auth.verify.ways-in-held]
+Nothing MUST be able to write a way into an account, or a session, without
+holding the account. A test MUST name whatever else changes such a record, with
+the reason that it lets nobody in.
 
 r[auth.verify.resend-throttle]
 Verification resend commands SHOULD be rate-limited by identifier to

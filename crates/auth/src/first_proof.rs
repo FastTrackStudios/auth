@@ -16,13 +16,11 @@ use uuid::Uuid;
 
 use crate::crypto::{generate_token, hash_token};
 use crate::flows::last_login_method::record_last_login_method;
-use crate::storage::WayUsed;
+use crate::storage::{Earlier, WayUsed};
 use crate::{ArchitectAuth, AuthSessionBundle, AuthStorage};
 
 /// How long the question can be answered.
 const ASKED_FOR_SECONDS: i64 = 15 * 60;
-
-const PASSWORD_PROVIDER: &str = "credential";
 
 /// The ways into an account, apart from its address's mail.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -87,9 +85,13 @@ where
             return Ok(Holder::Known(user));
         }
         let email = address(&user)?;
-        if self.ways_in(user.id).await?.is_empty() {
-            self.storage.mark_email_verified(user.id, &email).await?;
-            return self.user(user.id).await.map(Holder::Known);
+        let proven = self
+            .storage
+            .prove_address(user.id, &email, Earlier::Unasked)
+            .await?;
+        let user = self.user(user.id).await?;
+        if proven || user.email_verified || user.two_factor_enabled {
+            return Ok(Holder::Known(user));
         }
         let token = generate_token().map_err(|err| AuthFlowError::Internal(err.to_string()))?;
         self.storage
@@ -110,7 +112,7 @@ where
     /// `InvalidCredentials` when it is too old, or answered.
     pub async fn set_up_before(&self, ticket: &str) -> Result<(String, WaysIn), AuthFlowError> {
         let (user, _) = self.asked(ticket).await?;
-        Ok((address(&user)?, self.ways_in(user.id).await?))
+        Ok((address(&user)?, self.storage.ways_in(user.id).await?))
     }
 
     /// "I set it up", with the account's `password`: signed in, the address
@@ -128,11 +130,10 @@ where
     ) -> Result<AuthSessionBundle, AuthFlowError> {
         let (user, asked) = self.asked(ticket).await?;
         let password_hash = self.require_password(&user, password).await?;
-        self.storage
-            .mark_email_verified(user.id, &address(&user)?)
-            .await?;
-        let bundle = self.let_in(user.id, asked, ip_address, user_agent).await?;
-        self.still_the_way(bundle, WayUsed::Password(password_hash))
+        let stays = Earlier::Keep(password_hash.clone());
+        self.answered(&user, stays).await?;
+        let way = WayUsed::Password(password_hash);
+        self.let_in(user.id, way, asked, ip_address, user_agent)
             .await
     }
 
@@ -149,80 +150,21 @@ where
         user_agent: Option<String>,
     ) -> Result<AuthSessionBundle, AuthFlowError> {
         let (user, asked) = self.asked(ticket).await?;
-        let removed = self
-            .storage
-            .prove_address(user.id, &address(&user)?, false)
-            .await?;
-        // Answered elsewhere just now.
-        if !removed {
-            return Err(AuthFlowError::InvalidCredentials);
-        }
-        self.let_in(user.id, asked, ip_address, user_agent).await
+        self.answered(&user, Earlier::Remove).await?;
+        let way = WayUsed::Address(address(&user)?);
+        self.let_in(user.id, way, asked, ip_address, user_agent)
+            .await
     }
 
-    /// The other half of a password reset: what the mailed link says of what
-    /// else was set up.
-    pub(crate) async fn prove_by_reset(
-        &self,
-        user: &AuthUser,
-        before: Option<SetUpBefore>,
-    ) -> Result<(), AuthFlowError> {
-        if user.email_verified || user.two_factor_enabled {
-            return Ok(());
-        }
+    /// `InvalidCredentials` when it was answered elsewhere just now.
+    async fn answered(&self, user: &AuthUser, earlier: Earlier) -> Result<(), AuthFlowError> {
         let email = address(user)?;
-        let nothing = self.ways_in(user.id).await?.beside_password().is_empty();
-        match before {
-            Some(SetUpBefore::Remove) => {
-                self.storage.prove_address(user.id, &email, true).await?;
-                Ok(())
-            }
-            Some(SetUpBefore::Keep) => self.storage.mark_email_verified(user.id, &email).await,
-            None if nothing => self.storage.mark_email_verified(user.id, &email).await,
-            None => Ok(()),
+        let ours = self.storage.prove_address(user.id, &email, earlier);
+        if ours.await? {
+            Ok(())
+        } else {
+            Err(AuthFlowError::InvalidCredentials)
         }
-    }
-
-    pub(crate) async fn ways_in(&self, user_id: Uuid) -> Result<WaysIn, AuthFlowError> {
-        let now = Utc::now();
-        let user = self.user(user_id).await?;
-        let mut linked: Vec<_> = self
-            .storage
-            .list_accounts_by_user_id(user_id)
-            .await?
-            .into_iter()
-            .map(|account| account.provider_id)
-            .collect();
-        let all = linked.len();
-        linked.retain(|provider| provider != PASSWORD_PROVIDER);
-        let sessions = self.storage.list_sessions_by_user_id(user_id).await?;
-        let signed_in = sessions
-            .iter()
-            .filter(|session| session.active && session.expires_at > now);
-        Ok(WaysIn {
-            password: linked.len() < all,
-            linked,
-            passkeys: self.storage.list_passkeys_by_user_id(user_id).await?.len(),
-            phone: crate::flows::phone_number::user_phone_number_verified(&user)?,
-            api_keys: self.storage.list_api_keys_by_user_id(user_id).await?.len(),
-            agents: self
-                .storage
-                .list_agent_links_for_owner(user_id)
-                .await?
-                .len(),
-            second_factor: self
-                .storage
-                .find_two_factor_by_user_id(user_id)
-                .await?
-                .is_some(),
-            computers: self.storage.list_devices_for_user(user_id).await?.len(),
-            shared_org: self
-                .storage
-                .find_account_org(user_id)
-                .await?
-                .map(|org| org.display_name),
-            sessions: signed_in.count(),
-        })
     }
 
     /// Whom `ticket` was given to, and its record.
@@ -249,16 +191,14 @@ where
     async fn let_in(
         &self,
         user_id: Uuid,
+        way: WayUsed,
         asked: Uuid,
         ip_address: Option<String>,
         user_agent: Option<String>,
     ) -> Result<AuthSessionBundle, AuthFlowError> {
         self.storage.delete_verification(asked).await?;
         let user = self.user(user_id).await?;
-        let owes_a_factor = user.two_factor_enabled;
-        let bundle = self
-            .issue_login(user, ip_address, user_agent, !owes_a_factor)
-            .await?;
+        let bundle = self.issue_login(user, way, ip_address, user_agent).await?;
         record_last_login_method(self, bundle, "email-otp").await
     }
 

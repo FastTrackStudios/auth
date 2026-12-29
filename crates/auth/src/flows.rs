@@ -2,13 +2,12 @@
 
 pub mod admin {
     use auth_proto::{
-        AuthAccountCreate, AuthFlowError, AuthSessionBundle, AuthUser, AuthUserCreate, OrgMember,
+        AuthFlowError, AuthSessionBundle, AuthSessionCreate, AuthUser, AuthUserCreate, OrgMember,
     };
     use chrono::Utc;
 
-    use super::email_password::{
-        PASSWORD_PROVIDER_ID, normalize_email, validate_metadata, validate_password_strength,
-    };
+    use super::email_password::{normalize_email, validate_metadata, validate_password_strength};
+    use crate::storage::{Because, By, SetUp};
     use crate::{
         AdminCreateUser, AdminHasPermission, AdminSetUserPassword, ArchitectAuth, AuthAuditEvent,
         AuthStorage, AuthorizeAdmin, BanUser, HasPermissionResult, ImpersonateUser,
@@ -172,20 +171,7 @@ pub mod admin {
                 .await?;
 
             if let Some(password_hash) = password_hash {
-                self.storage
-                    .create_account(AuthAccountCreate {
-                        account_id: user.id.to_string(),
-                        provider_id: PASSWORD_PROVIDER_ID.into(),
-                        user_id: user.id,
-                        access_token_ciphertext: None,
-                        refresh_token_ciphertext: None,
-                        id_token_ciphertext: None,
-                        access_token_expires_at: None,
-                        refresh_token_expires_at: None,
-                        scope: None,
-                        password_hash: Some(password_hash),
-                    })
-                    .await?;
+                self.put_password(user.id, password_hash).await?;
             }
 
             self.record_admin_audit(admin.id, Some(user.id), "admin.create_user")
@@ -229,7 +215,6 @@ pub mod admin {
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
 
             self.put_password(user.id, password_hash).await?;
-            self.storage.deactivate_sessions_by_user_id(user.id).await?;
             self.record_admin_audit(admin.id, Some(input.user_id), "admin.set_user_password")
                 .await
         }
@@ -322,39 +307,21 @@ pub mod admin {
             self.reject_breached_password(new_password).await?;
             let password_hash = hash_password(new_password)
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
-            self.put_password(user.id, password_hash).await?;
-            self.storage.deactivate_sessions_by_user_id(user.id).await
+            self.put_password(user.id, password_hash).await
         }
 
-        /// `password_hash` is the account's password now, whether it had one
-        /// or not. What it had signed in is the caller's to end.
-        pub(crate) async fn put_password(
+        /// `hash` is the account's password now, whether it had one or not,
+        /// and nobody is signed in to it.
+        async fn put_password(
             &self,
             user_id: uuid::Uuid,
-            password_hash: String,
+            hash: String,
         ) -> Result<(), AuthFlowError> {
-            let held = self.storage.find_password_account_by_user_id(user_id);
-            if held.await?.is_some() {
-                return self
-                    .storage
-                    .update_password_hash(user_id, password_hash)
-                    .await;
-            }
-            self.storage
-                .create_account(AuthAccountCreate {
-                    account_id: user_id.to_string(),
-                    provider_id: PASSWORD_PROVIDER_ID.into(),
-                    user_id,
-                    access_token_ciphertext: None,
-                    refresh_token_ciphertext: None,
-                    id_token_ciphertext: None,
-                    access_token_expires_at: None,
-                    refresh_token_expires_at: None,
-                    scope: None,
-                    password_hash: Some(password_hash),
-                })
-                .await
-                .map(|_| ())
+            let password = SetUp::Password {
+                hash,
+                instead_of: None,
+            };
+            self.storage.set_up(By::Operator(user_id), password).await
         }
 
         // r[impl auth.admin.requires-role]
@@ -448,20 +415,26 @@ pub mod admin {
             if admin.id == input.user_id {
                 return Err(AuthFlowError::PermissionDenied);
             }
+            let theirs = self.current_session(CurrentSession {
+                token: input.session_token,
+            });
+            let theirs = theirs.await?.session.id;
             let user = self
                 .storage
                 .find_user_by_id(input.user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            let session = self
-                .issue_session(
-                    user,
-                    input.ip_address,
-                    input.user_agent,
-                    Some(admin.id),
-                    None,
-                )
-                .await?;
+            let (token, new) = self.new_session(user.id, input.ip_address, input.user_agent)?;
+            let new = AuthSessionCreate {
+                impersonated_by: Some(admin.id),
+                ..new
+            };
+            let session = self.storage.create_session(new, Because::Admin(theirs));
+            let session = AuthSessionBundle {
+                user,
+                session: session.await?,
+                token,
+            };
             self.record_admin_audit(admin.id, Some(input.user_id), "admin.impersonate_user")
                 .await?;
             Ok(session)
@@ -550,7 +523,7 @@ pub mod admin {
 pub mod api_keys {
     use chrono::Utc;
 
-    use crate::storage::SetUp;
+    use crate::storage::{ApiKeyChange, By, SetUp};
     use crate::{
         ApiKeyBundle, ArchitectAuth, AuthStorage, AuthenticateApiKey, AuthorizeApiKey,
         CreateApiKey, DeleteApiKey, GetApiKey, ListApiKeys, NewApiKey, RevokeApiKey, UpdateApiKey,
@@ -591,7 +564,7 @@ pub mod api_keys {
             let (key, api_key) = self.new_api_key(session.user.id, key)?;
             let key_hash = api_key.key_hash.clone();
             self.storage
-                .set_up(session.session.id, SetUp::ApiKey(api_key))
+                .set_up(By::Session(session.session.id), SetUp::ApiKey(api_key))
                 .await?;
             let api_key = self.storage.find_api_key_by_hash(&key_hash).await?;
             Ok(ApiKeyBundle {
@@ -620,7 +593,12 @@ pub mod api_keys {
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
             let (key, api_key) = self.new_api_key(user.id, input)?;
-            let api_key = self.storage.create_api_key(api_key).await?;
+            let key_hash = api_key.key_hash.clone();
+            self.storage
+                .set_up(By::Operator(user.id), SetUp::ApiKey(api_key))
+                .await?;
+            let api_key = self.storage.find_api_key_by_hash(&key_hash).await?;
+            let api_key = api_key.ok_or(AuthFlowError::InvalidCredentials)?;
             Ok(ApiKeyBundle { api_key, user, key })
         }
 
@@ -655,9 +633,9 @@ pub mod api_keys {
             Ok((key, api_key))
         }
 
-        /// What of the account at `email` a new password leaves as it was:
-        /// the API keys that can be used, the agents, and the second factor
-        /// that is on.
+        /// The ways into the account at `email` that a new password leaves as
+        /// they were: of its API keys those that can be used, of a second
+        /// factor one that is on.
         pub async fn ways_a_reset_leaves(&self, email: &str) -> Result<WaysIn, AuthFlowError> {
             let Some(user) = self.find_user_by_email(email).await? else {
                 return Ok(WaysIn::default());
@@ -667,12 +645,11 @@ pub mod api_keys {
             let usable = keys
                 .iter()
                 .filter(|key| key.enabled && key.expires_at.is_none_or(|at| at > now));
-            let agents = self.storage.list_agent_links_for_owner(user.id).await?;
+            let left = self.storage.ways_in(user.id).await?.beside_password();
             Ok(WaysIn {
                 api_keys: usable.count(),
-                agents: agents.len(),
                 second_factor: user.two_factor_enabled,
-                ..WaysIn::default()
+                ..left
             })
         }
 
@@ -722,26 +699,21 @@ pub mod api_keys {
                     token: input.session_token,
                 })
                 .await?;
-            let api_key = self
-                .storage
-                .find_api_key_by_id(input.api_key_id)
-                .await?
-                .ok_or(AuthFlowError::InvalidCredentials)?;
-            if api_key.user_id != session.user.id {
-                return Err(AuthFlowError::PermissionDenied);
-            }
+            let change = ApiKeyChange {
+                name: input.name,
+                enabled: input.enabled,
+                expires_at: input.expires_at,
+                permissions_json: input.permissions_json,
+                rate_limit_time_window: input.rate_limit_time_window,
+                rate_limit_max: input.rate_limit_max,
+                metadata_json: input.metadata_json,
+            };
+            let change = SetUp::ApiKeyChange(input.api_key_id, change);
             self.storage
-                .update_api_key(
-                    input.api_key_id,
-                    input.name,
-                    input.enabled,
-                    input.expires_at,
-                    input.permissions_json,
-                    input.rate_limit_time_window,
-                    input.rate_limit_max,
-                    input.metadata_json,
-                )
-                .await
+                .set_up(By::Session(session.session.id), change)
+                .await?;
+            let api_key = self.storage.find_api_key_by_id(input.api_key_id).await?;
+            api_key.ok_or(AuthFlowError::InvalidCredentials)
         }
 
         // r[impl auth.apikey.disabled]
@@ -829,9 +801,7 @@ pub mod api_keys {
             if api_key.user_id != session.user.id {
                 return Err(AuthFlowError::PermissionDenied);
             }
-            self.storage
-                .set_api_key_enabled(input.api_key_id, false)
-                .await
+            self.storage.disable_api_key(input.api_key_id).await
         }
 
         // r[impl auth.apikey.delete]
@@ -1230,16 +1200,10 @@ pub mod username {
                 return Err(AuthFlowError::InvalidCredentials);
             }
             self.forgive(guess).await?;
-            let bundle = self
-                .issue_login(
-                    user.clone(),
-                    input.ip_address,
-                    input.user_agent,
-                    !user.two_factor_enabled,
-                )
-                .await?;
             let way = WayUsed::Password(password_hash);
-            let bundle = self.still_the_way(bundle, way).await?;
+            let bundle = self
+                .issue_login(user, way, input.ip_address, input.user_agent)
+                .await?;
             record_last_login_method(self, bundle, "username").await
         }
 
@@ -1276,7 +1240,6 @@ pub mod username {
                     bundle.user.username,
                     bundle.user.display_username,
                     merge(input.image, bundle.user.image),
-                    None,
                 )
                 .await
         }
@@ -1305,7 +1268,6 @@ pub mod username {
                     Some(username),
                     Some(input.display_username.unwrap_or(input.username)),
                     bundle.user.image,
-                    None,
                 )
                 .await
         }
@@ -1491,7 +1453,7 @@ pub mod email_password {
 
     use crate::first_proof::{SetUpBefore, WaysIn};
     use crate::guesses::{PASSWORDS, signs_in_as};
-    use crate::storage::{SetUp, WayUsed};
+    use crate::storage::{Because, By, PasswordReset, SetUp, WayUsed};
     use crate::{
         ArchitectAuth, AuthService, AuthStorage, ChangeEmail, ChangePassword,
         CompletePasswordReset, CreateEmailPasswordUser, DeleteUser, ListAccounts, ListSessions,
@@ -1581,8 +1543,9 @@ pub mod email_password {
 
             let password_hash = hash_password(&input.password)
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
-            let token = generate_token().map_err(|err| AuthFlowError::Internal(err.to_string()))?;
-            let token_hash = hash_token(&self.config.secret, &token);
+            // Whose it is, storage knows: the account is made with it.
+            let nobody = uuid::Uuid::nil();
+            let (token, session) = self.new_session(nobody, input.ip_address, input.user_agent)?;
             let (user, session) = self
                 .storage
                 .create_user_account_session(
@@ -1600,28 +1563,8 @@ pub mod email_password {
                         ban_expires: None,
                         metadata_json: metadata_json.unwrap_or_else(|| "{}".into()),
                     },
-                    AuthAccountCreate {
-                        account_id: canonical_email,
-                        provider_id: PASSWORD_PROVIDER_ID.into(),
-                        user_id: uuid::Uuid::nil(),
-                        access_token_ciphertext: None,
-                        refresh_token_ciphertext: None,
-                        id_token_ciphertext: None,
-                        access_token_expires_at: None,
-                        refresh_token_expires_at: None,
-                        scope: None,
-                        password_hash: Some(password_hash),
-                    },
-                    AuthSessionCreate {
-                        user_id: uuid::Uuid::nil(),
-                        token_hash,
-                        expires_at: crate::expiry::expires_in(self.config.session_ttl_seconds),
-                        ip_address: input.ip_address,
-                        user_agent: input.user_agent,
-                        impersonated_by: None,
-                        active_organization_id: None,
-                        active: true,
-                    },
+                    password_account(nobody, canonical_email, password_hash),
+                    session,
                 )
                 .await?;
             self.record_login(&session).await?;
@@ -1724,31 +1667,11 @@ pub mod email_password {
         ) -> Result<AuthSessionBundle, AuthFlowError> {
             let (user, password_hash) = self.whose_password(&input.email, &input.password).await?;
 
-            let bundle = self
-                .issue_login(
-                    user.clone(),
-                    input.ip_address,
-                    input.user_agent,
-                    !user.two_factor_enabled,
-                )
-                .await?;
             let way = WayUsed::Password(password_hash);
-            let bundle = self.still_the_way(bundle, way).await?;
+            let bundle = self
+                .issue_login(user, way, input.ip_address, input.user_agent)
+                .await?;
             record_last_login_method(self, bundle, "email").await
-        }
-
-        /// `bundle`, if `way`, which it was just made with, is still the
-        /// account's ([`AuthStorage::still_lets_in`]).
-        pub(crate) async fn still_the_way(
-            &self,
-            bundle: AuthSessionBundle,
-            way: WayUsed,
-        ) -> Result<AuthSessionBundle, AuthFlowError> {
-            if self.storage.still_lets_in(bundle.session.id, &way).await? {
-                Ok(bundle)
-            } else {
-                Err(AuthFlowError::InvalidCredentials)
-            }
         }
 
         // r[impl auth.sessions.current.valid]
@@ -1780,11 +1703,19 @@ pub mod email_password {
 
         // r[impl auth.sessions.signout]
         // r[impl auth.sessions.signout-idempotence]
+        // r[impl auth.sessions.signout-renewed]
         pub async fn sign_out(&self, input: SignOut) -> Result<(), AuthFlowError> {
-            let token_hash = hash_token(&self.config.secret, &input.token);
-            self.storage
-                .deactivate_session_by_token_hash(&token_hash)
-                .await
+            let secret = &self.config.secret;
+            let mut token = Some(input.token);
+            // An app that never got the answer to its renewal signs out with
+            // the token it has: the session that took its place ends too.
+            while let Some(over) = token {
+                self.storage
+                    .deactivate_session_by_token_hash(&hash_token(secret, &over))
+                    .await?;
+                token = self.renewed_to(&over).await?.map(|(next, _)| next);
+            }
+            Ok(())
         }
 
         // r[impl auth.sessions.refresh]
@@ -1802,34 +1733,50 @@ pub mod email_password {
                 Err(AuthFlowError::SessionExpired) => return self.renewed_already(&token).await,
                 current => current?,
             };
-            // Issue the replacement before deactivating the old session
-            // — a crash in between leaves an extra live session, never
-            // a locked-out user.
-            let refreshed = self
-                .issue_session(
-                    bundle.user,
-                    bundle.session.ip_address.clone(),
-                    bundle.session.user_agent.clone(),
-                    bundle.session.impersonated_by,
-                    bundle.session.active_organization_id,
-                )
-                .await?;
-            let sealed =
-                encrypt_secret(&renewal_key(&self.config.secret, &token), &refreshed.token);
+            let AuthSessionBundle { user, session, .. } = bundle;
+            let (next, new) = self.new_session(
+                user.id,
+                session.ip_address.clone(),
+                session.user_agent.clone(),
+            )?;
+            let new = AuthSessionCreate {
+                impersonated_by: session.impersonated_by,
+                active_organization_id: session.active_organization_id,
+                ..new
+            };
+            let sealed = encrypt_secret(&renewal_key(&self.config.secret, &token), &next);
             let again = auth_proto::AuthVerificationCreate {
                 identifier: renewal_identifier(&self.config.secret, &token),
                 value_hash: sealed.map_err(|err| AuthFlowError::Internal(err.to_string()))?,
                 expires_at: crate::expiry::expires_in(RENEWAL_REPEAT_SECONDS),
             };
-            let renewed =
-                self.storage
-                    .renew_session(bundle.session.id, refreshed.session.id, again);
-            if !renewed.await? {
-                // Ended while the new one was made, which is over too; or
-                // renewed by somebody else at the same moment.
-                return self.renewed_already(&token).await;
+            match self.storage.renew_session(session.id, new, again).await? {
+                Some(session) => Ok(AuthSessionBundle {
+                    user,
+                    session,
+                    token: next,
+                }),
+                // Ended just now, or renewed by somebody else at the same
+                // moment.
+                None => self.renewed_already(&token).await,
             }
-            Ok(refreshed)
+        }
+
+        /// The token that took the place of `token`, and until when it is
+        /// given out again.
+        async fn renewed_to(
+            &self,
+            token: &str,
+        ) -> Result<Option<(String, chrono::DateTime<Utc>)>, AuthFlowError> {
+            let secret = &self.config.secret;
+            let renewed = self
+                .storage
+                .find_latest_verification_by_identifier(&renewal_identifier(secret, token))
+                .await?;
+            Ok(renewed.and_then(|renewed| {
+                let next = decrypt_secret(&renewal_key(secret, token), &renewed.value_hash);
+                Some((next.ok()?, renewed.expires_at))
+            }))
         }
 
         /// The session that took the place of `token`'s, for whoever asks for
@@ -1838,17 +1785,13 @@ pub mod email_password {
         /// that session itself goes on.
         // r[impl auth.sessions.refresh-repeat]
         async fn renewed_already(&self, token: &str) -> Result<AuthSessionBundle, AuthFlowError> {
-            let secret = &self.config.secret;
-            let renewed = self
-                .storage
-                .find_latest_verification_by_identifier(&renewal_identifier(secret, token))
+            let (token, _) = self
+                .renewed_to(token)
                 .await?
-                .filter(|renewed| renewed.expires_at > Utc::now())
+                .filter(|(_, until)| *until > Utc::now())
                 .ok_or(AuthFlowError::SessionExpired)?;
-            let token = decrypt_secret(&renewal_key(secret, token), &renewed.value_hash)
-                .map_err(|_| AuthFlowError::SessionExpired)?;
             let bundle = self.current_session(CurrentSession { token }).await?;
-            // As for a new session (`issue_session`).
+            // As for a new session.
             if bundle.session.impersonated_by.is_none() && is_banned(&bundle.user) {
                 return Err(AuthFlowError::PermissionDenied);
             }
@@ -1939,11 +1882,12 @@ pub mod email_password {
 
             let new_hash = hash_password(&input.new_password)
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
+            let password = SetUp::Password {
+                hash: new_hash,
+                instead_of: Some(existing_hash),
+            };
             self.storage
-                .set_up(bundle.session.id, SetUp::Password(new_hash))
-                .await?;
-            self.storage
-                .deactivate_sessions_by_user_id(bundle.user.id)
+                .set_up(By::Session(bundle.session.id), password)
                 .await
         }
 
@@ -2009,7 +1953,7 @@ pub mod email_password {
             if user.email_verified || user.two_factor_enabled {
                 return Ok(WaysIn::default());
             }
-            Ok(self.ways_in(user.id).await?.beside_password())
+            Ok(self.storage.ways_in(user.id).await?.beside_password())
         }
 
         /// Whose password the mailed link resets, and its record.
@@ -2051,12 +1995,14 @@ pub mod email_password {
 
             let new_hash = hash_password(&input.new_password)
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
-            self.put_password(user.id, new_hash).await?;
-            self.storage.delete_verification(link).await?;
-            self.prove_by_reset(&user, before).await?;
-            // As a changed password does: whoever is signed in with the old
-            // one may be the reason it was reset.
-            self.storage.deactivate_sessions_by_user_id(user.id).await
+            let reset = PasswordReset {
+                user_id: user.id,
+                email: user.email.ok_or(AuthFlowError::InvalidCredentials)?,
+                link,
+                password_hash: new_hash,
+                before,
+            };
+            self.storage.reset_password(reset).await
         }
 
         // r[impl auth.verify.token-random]
@@ -2116,8 +2062,8 @@ pub mod email_password {
             let signed_in = self.current_session(CurrentSession {
                 token: input.session_token,
             });
-            let user = match signed_in.await {
-                Ok(bundle) if bundle.user.id == input.user_id => bundle.user,
+            let AuthSessionBundle { user, session, .. } = match signed_in.await {
+                Ok(bundle) if bundle.user.id == input.user_id => bundle,
                 Ok(_) | Err(AuthFlowError::InvalidCredentials | AuthFlowError::SessionExpired) => {
                     return Err(AuthFlowError::VerificationRequired);
                 }
@@ -2135,7 +2081,7 @@ pub mod email_password {
                 return Err(AuthFlowError::InvalidCredentials);
             }
             self.storage
-                .mark_email_verified(input.user_id, &email)
+                .set_up(By::Session(session.id), SetUp::AddressProven(email))
                 .await?;
             self.storage.delete_verification(verification.id).await
         }
@@ -2153,7 +2099,7 @@ pub mod email_password {
             email: String,
         ) -> Result<auth_proto::AuthUser, AuthFlowError> {
             self.storage
-                .set_up(session.id, SetUp::Address(email))
+                .set_up(By::Session(session.id), SetUp::Address(email))
                 .await?;
             self.void_address_links(session.user_id).await?;
             let user = self.storage.find_user_by_id(session.user_id).await?;
@@ -2247,11 +2193,13 @@ pub mod email_password {
             // Verification resets: the new address has not been proven to
             // belong to anyone yet, and inheriting the old address's
             // verified flag would be a lie the rest of the system trusts.
-            let updated = self
-                .storage
-                .update_user_email(user.id, canonical_email.clone(), false)
-                .await?;
+            // With a second factor on it is refused: its person turns that
+            // off first.
+            let address = SetUp::Address(canonical_email.clone());
+            self.storage.set_up(By::Operator(user.id), address).await?;
             self.void_address_links(user.id).await?;
+            let updated = self.storage.find_user_by_id(user.id).await?;
+            let updated = updated.ok_or(AuthFlowError::InvalidCredentials)?;
             self.storage
                 .record_email_change(
                     updated.id,
@@ -2324,65 +2272,67 @@ pub mod email_password {
             self.storage.list_accounts_by_user_id(bundle.user.id).await
         }
 
-        // r[impl auth.sessions.token-random]
-        // r[impl auth.sessions.token-hash-storage]
-        // r[impl auth.sessions.ttl]
-        // r[impl auth.sessions.context]
-        // r[impl auth.core.timestamps]
+        /// A session of `user`'s, `because` of what must hold in the moment
+        /// it is made ([`AuthStorage::create_session`]).
         pub(crate) async fn issue_session(
             &self,
             user: auth_proto::AuthUser,
+            because: Because,
             ip_address: Option<String>,
             user_agent: Option<String>,
-            impersonated_by: Option<uuid::Uuid>,
-            active_organization_id: Option<uuid::Uuid>,
         ) -> Result<AuthSessionBundle, AuthFlowError> {
-            self.issue_session_with_state(
+            let (token, new) = self.new_session(user.id, ip_address, user_agent)?;
+            let session = self.storage.create_session(new, because).await?;
+            Ok(AuthSessionBundle {
                 user,
-                ip_address,
-                user_agent,
-                impersonated_by,
-                active_organization_id,
-                true,
-            )
-            .await
+                session,
+                token,
+            })
         }
 
-        /// The session of a person who has just shown who they are, with a
-        /// password, a passkey, a provider, or a code or link sent to them.
-        /// Not `active` while a second factor is owed.
+        /// The session of a person who has just shown who they are, by `way`.
         ///
         /// The only sessions [`Self::issue_session`] isn't for: it makes one
-        /// from another, or for somebody who showed nothing (an admin as
-        /// somebody else, a guest, a device's code).
+        /// from another, or for somebody who showed nothing (a guest, a
+        /// device's code).
         // r[impl auth.app-devices.login]
+        // r[impl auth.twofactor.signin-required]
         pub(crate) async fn issue_login(
             &self,
             user: auth_proto::AuthUser,
+            way: WayUsed,
             ip_address: Option<String>,
             user_agent: Option<String>,
-            active: bool,
         ) -> Result<AuthSessionBundle, AuthFlowError> {
-            let bundle = self
-                .issue_session_with_state(user, ip_address, user_agent, None, None, active)
-                .await?;
-            self.record_login(&bundle.session).await?;
-            Ok(bundle)
+            let (token, new) = self.new_session(user.id, ip_address, user_agent)?;
+            let new = AuthSessionCreate {
+                // Not on while a second factor is owed, whatever the way.
+                active: !user.two_factor_enabled,
+                ..new
+            };
+            let session = self.storage.create_session(new, Because::Way(way)).await?;
+            self.record_login(&session).await?;
+            Ok(AuthSessionBundle {
+                user,
+                session,
+                token,
+            })
         }
 
         /// A login only if no second factor is owed, since it asks for none.
         pub(crate) async fn issue_one_tap_session(
             &self,
             user: auth_proto::AuthUser,
+            way: WayUsed,
             ip_address: Option<String>,
             user_agent: Option<String>,
         ) -> Result<AuthSessionBundle, AuthFlowError> {
             if user.two_factor_enabled {
                 return self
-                    .issue_session(user, ip_address, user_agent, None, None)
+                    .issue_session(user, Because::Way(way), ip_address, user_agent)
                     .await;
             }
-            self.issue_login(user, ip_address, user_agent, true).await
+            self.issue_login(user, way, ip_address, user_agent).await
         }
 
         async fn record_login(
@@ -2399,48 +2349,31 @@ pub mod email_password {
             self.storage.record_login(login).await
         }
 
-        pub(crate) async fn issue_session_with_state(
+        /// A new session of the account `user_id`: its token, and what is kept
+        /// of it.
+        // r[impl auth.sessions.token-random]
+        // r[impl auth.sessions.token-hash-storage]
+        // r[impl auth.sessions.ttl]
+        // r[impl auth.sessions.context]
+        // r[impl auth.core.timestamps]
+        pub(crate) fn new_session(
             &self,
-            user: auth_proto::AuthUser,
+            user_id: uuid::Uuid,
             ip_address: Option<String>,
             user_agent: Option<String>,
-            impersonated_by: Option<uuid::Uuid>,
-            active_organization_id: Option<uuid::Uuid>,
-            active: bool,
-        ) -> Result<AuthSessionBundle, AuthFlowError> {
-            // An admin may look at a banned person's account as that person.
-            let may_be_banned = impersonated_by.is_some();
-            if !may_be_banned && is_banned(&user) {
-                return Err(AuthFlowError::PermissionDenied);
-            }
+        ) -> Result<(String, AuthSessionCreate), AuthFlowError> {
             let token = generate_token().map_err(|err| AuthFlowError::Internal(err.to_string()))?;
-            let token_hash = hash_token(&self.config.secret, &token);
-            let session = self
-                .storage
-                .create_session(auth_proto::AuthSessionCreate {
-                    user_id: user.id,
-                    token_hash,
-                    expires_at: crate::expiry::expires_in(self.config.session_ttl_seconds),
-                    ip_address,
-                    user_agent,
-                    impersonated_by,
-                    active_organization_id,
-                    active,
-                })
-                .await?;
-            // Banned while it was being made: the ban ended the sessions
-            // there were.
-            let now = self.storage.find_user_by_id(user.id).await?;
-            if !may_be_banned && now.is_none_or(|now| is_banned(&now)) {
-                self.storage.deactivate_session_by_id(session.id).await?;
-                return Err(AuthFlowError::PermissionDenied);
-            }
-
-            Ok(AuthSessionBundle {
-                user,
-                session,
-                token,
-            })
+            let new = AuthSessionCreate {
+                user_id,
+                token_hash: hash_token(&self.config.secret, &token),
+                expires_at: crate::expiry::expires_in(self.config.session_ttl_seconds),
+                ip_address,
+                user_agent,
+                impersonated_by: None,
+                active_organization_id: None,
+                active: true,
+            };
+            Ok((token, new))
         }
     }
 
@@ -2640,6 +2573,26 @@ pub mod email_password {
         }
     }
 
+    /// The password of an account, as it is kept.
+    pub(crate) fn password_account(
+        user_id: uuid::Uuid,
+        account_id: String,
+        hash: String,
+    ) -> AuthAccountCreate {
+        AuthAccountCreate {
+            account_id,
+            provider_id: PASSWORD_PROVIDER_ID.into(),
+            user_id,
+            access_token_ciphertext: None,
+            refresh_token_ciphertext: None,
+            id_token_ciphertext: None,
+            access_token_expires_at: None,
+            refresh_token_expires_at: None,
+            scope: None,
+            password_hash: Some(hash),
+        }
+    }
+
     fn password_reset_identifier(canonical_email: &str) -> String {
         format!("password-reset:{canonical_email}")
     }
@@ -2676,13 +2629,12 @@ pub mod email_password {
 
         use async_trait::async_trait;
         use auth_proto::{
-            AuthAccount, AuthAccountCreate, AuthApiKey, AuthApiKeyCreate, AuthFlowError,
-            AuthInvitation, AuthInvitationCreate, AuthMember, AuthMemberCreate, AuthOrganization,
+            AuthAccount, AuthAccountCreate, AuthApiKey, AuthFlowError, AuthInvitation,
+            AuthInvitationCreate, AuthMember, AuthMemberCreate, AuthOrganization,
             AuthOrganizationCreate, AuthOrganizationRole, AuthOrganizationRoleCreate, AuthPasskey,
-            AuthPasskeyCreate, AuthSession, AuthSessionBundle, AuthSessionCreate, AuthTeam,
-            AuthTeamCreate, AuthTeamMember, AuthTeamMemberCreate, AuthTwoFactor,
-            AuthTwoFactorCreate, AuthUser, AuthUserCreate, AuthVerification,
-            AuthVerificationCreate,
+            AuthSession, AuthSessionBundle, AuthSessionCreate, AuthTeam, AuthTeamCreate,
+            AuthTeamMember, AuthTeamMemberCreate, AuthTwoFactor, AuthUser, AuthUserCreate,
+            AuthVerification, AuthVerificationCreate,
         };
         use base64::Engine;
         use chrono::{DateTime, Duration, Utc};
@@ -2690,7 +2642,8 @@ pub mod email_password {
         use totp_rs::{Algorithm, Secret, TOTP};
         use uuid::Uuid;
 
-        use crate::storage::{SetUp, WayUsed};
+        use crate::first_proof::{SetUpBefore, WaysIn};
+        use crate::storage::{Because, By, Earlier, PasswordReset, SetUp, WayUsed};
         use crate::{
             AcceptInvitation, AddTeamMember, AdditionalFieldSpec, AdditionalFieldType,
             AdditionalFieldsConfig, AdminCreateUser, AdminHasPermission, AdminSetUserPassword,
@@ -2743,13 +2696,346 @@ pub mod email_password {
                 sessions.find(|session| session.id == id).cloned()
             }
 
-            /// `to`, made from `from`, if that is still on. Else both are over.
-            fn successor(&mut self, from: Uuid, to: Uuid) -> Option<AuthSession> {
-                if self.session(from).is_some_and(|from| from.active) {
-                    return self.session(to).filter(|to| to.active);
+            /// Whether the session `id` stands.
+            fn stands(&self, id: Uuid) -> Option<AuthSession> {
+                let stands = |it: &AuthSession| it.active && it.expires_at > Utc::now();
+                self.session(id).filter(stands)
+            }
+
+            fn user(&mut self, id: Uuid) -> Result<&mut AuthUser, AuthFlowError> {
+                let user = self.users.get_mut(&id);
+                user.ok_or(AuthFlowError::InvalidCredentials)
+            }
+
+            fn has(&self, user: &AuthUser, way: &WayUsed) -> bool {
+                let mut accounts = self.accounts_by_user.get(&user.id).into_iter().flatten();
+                match way {
+                    WayUsed::Password(hash) => {
+                        accounts.any(|it| it.password_hash.as_ref() == Some(hash))
+                    }
+                    WayUsed::LinkedAccount {
+                        provider_id,
+                        account_id,
+                    } => accounts
+                        .any(|it| (&it.provider_id, &it.account_id) == (provider_id, account_id)),
+                    WayUsed::Passkey(id) => {
+                        let passkey = self.passkeys_by_credential_id.get(id);
+                        passkey.is_some_and(|passkey| passkey.user_id == user.id)
+                    }
+                    WayUsed::Phone(number) => {
+                        crate::flows::phone_number::user_phone_number_proven(user, number)
+                    }
+                    WayUsed::Address(email) => user.email.as_ref() == Some(email),
                 }
-                self.end_sessions(|session| session.id == to);
-                None
+            }
+
+            fn ways_in(&mut self, user_id: Uuid) -> Result<WaysIn, AuthFlowError> {
+                let user = self.user(user_id)?.clone();
+                let accounts = self.accounts_by_user.get(&user_id).into_iter().flatten();
+                let (password, linked): (Vec<_>, Vec<_>) = accounts
+                    .map(|account| account.provider_id.clone())
+                    .partition(|provider| provider == super::PASSWORD_PROVIDER_ID);
+                let passkeys = self.passkeys_by_credential_id.values();
+                let keys = self.api_keys_by_id.values();
+                let agents = self.agent_links.values();
+                let sessions = self.sessions_by_token_hash.values();
+                let computers = self.devices.values();
+                let shared = self.account_orgs.get(&user_id);
+                Ok(WaysIn {
+                    password: !password.is_empty(),
+                    linked,
+                    passkeys: passkeys.filter(|it| it.user_id == user_id).count(),
+                    phone: crate::flows::phone_number::user_phone_number_verified(&user)?,
+                    api_keys: keys.filter(|it| it.user_id == user_id).count(),
+                    agents: agents.filter(|it| it.owner_user_id == user_id).count(),
+                    second_factor: self.two_factors.contains_key(&user_id),
+                    computers: computers.filter(|it| it.user_id == user_id).count(),
+                    shared_org: shared.map(|org| org.display_name.clone()),
+                    sessions: sessions
+                        .filter(|it| it.user_id == user_id && self.stands(it.id).is_some())
+                        .count(),
+                })
+            }
+
+            fn add_session(&mut self, user_id: Uuid, input: AuthSessionCreate) -> AuthSession {
+                let now = Utc::now();
+                let session = AuthSession {
+                    id: Uuid::new_v4(),
+                    user_id,
+                    token_hash: input.token_hash,
+                    expires_at: input.expires_at,
+                    ip_address: input.ip_address,
+                    user_agent: input.user_agent,
+                    impersonated_by: input.impersonated_by,
+                    active_organization_id: input.active_organization_id,
+                    active: input.active,
+                    created_at: now,
+                    updated_at: now,
+                };
+                self.sessions_by_token_hash
+                    .insert(session.token_hash.clone(), session.clone());
+                session
+            }
+
+            fn add_account(&mut self, user_id: Uuid, input: AuthAccountCreate) {
+                let now = Utc::now();
+                let account = AuthAccount {
+                    id: Uuid::new_v4(),
+                    account_id: input.account_id,
+                    provider_id: input.provider_id,
+                    user_id,
+                    access_token_ciphertext: input.access_token_ciphertext,
+                    refresh_token_ciphertext: input.refresh_token_ciphertext,
+                    id_token_ciphertext: input.id_token_ciphertext,
+                    access_token_expires_at: input.access_token_expires_at,
+                    refresh_token_expires_at: input.refresh_token_expires_at,
+                    scope: input.scope,
+                    password_hash: input.password_hash,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let accounts = self.accounts_by_user.entry(user_id).or_default();
+                accounts.push(account.clone());
+                let key = (account.provider_id.clone(), account.account_id.clone());
+                self.accounts_by_provider.insert(key, account);
+            }
+
+            fn put_password(&mut self, user_id: Uuid, hash: String) {
+                let mut accounts = self
+                    .accounts_by_user
+                    .get_mut(&user_id)
+                    .into_iter()
+                    .flatten();
+                let held = accounts.find(|it| it.provider_id == super::PASSWORD_PROVIDER_ID);
+                if let Some(account) = held {
+                    account.password_hash = Some(hash);
+                    account.updated_at = Utc::now();
+                } else {
+                    let first = super::password_account(user_id, user_id.to_string(), hash);
+                    self.add_account(user_id, first);
+                }
+            }
+
+            fn set_up(&mut self, user_id: Uuid, what: SetUp) -> Result<(), AuthFlowError> {
+                let refused = AuthFlowError::InvalidCredentials;
+                let now = Utc::now();
+                match what {
+                    SetUp::LinkedAccount(input) => self.add_account(user_id, input),
+                    SetUp::Password { hash, instead_of } => {
+                        let user = self.user(user_id)?.clone();
+                        if instead_of.is_some_and(|old| !self.has(&user, &WayUsed::Password(old))) {
+                            return Err(refused);
+                        }
+                        self.put_password(user_id, hash);
+                        self.end_sessions_of(user_id);
+                    }
+                    SetUp::Passkey(input) => {
+                        let id = input.credential_id;
+                        if self.passkeys_by_credential_id.contains_key(&id) {
+                            let why = "passkey credential already exists";
+                            return Err(AuthFlowError::InvalidInput(why.into()));
+                        }
+                        let passkey = AuthPasskey {
+                            id: Uuid::new_v4(),
+                            name: input.name,
+                            user_id,
+                            public_key: input.public_key,
+                            credential_id: id.clone(),
+                            counter: input.counter,
+                            device_type: input.device_type,
+                            backed_up: input.backed_up,
+                            transports: input.transports,
+                            created_at: now,
+                        };
+                        self.passkeys_by_credential_id.insert(id, passkey);
+                    }
+                    SetUp::ApiKey(input) => {
+                        let key = AuthApiKey {
+                            id: Uuid::new_v4(),
+                            name: input.name,
+                            prefix: input.prefix,
+                            key_hash: input.key_hash,
+                            user_id,
+                            enabled: input.enabled,
+                            rate_limit_enabled: input.rate_limit_enabled,
+                            rate_limit_time_window: input.rate_limit_time_window,
+                            rate_limit_max: input.rate_limit_max,
+                            request_count: input.request_count,
+                            remaining: input.remaining,
+                            expires_at: input.expires_at,
+                            permissions_json: input.permissions_json,
+                            metadata_json: input.metadata_json,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        self.api_keys_by_hash
+                            .insert(key.key_hash.clone(), key.clone());
+                        self.api_keys_by_id.insert(key.id, key);
+                    }
+                    SetUp::ApiKeyChange(id, change) => {
+                        let key = self.api_keys_by_id.get_mut(&id).ok_or(refused)?;
+                        if key.user_id != user_id {
+                            return Err(AuthFlowError::PermissionDenied);
+                        }
+                        let name = key.name.take();
+                        key.name = change.name.or(name);
+                        key.enabled = change.enabled.unwrap_or(key.enabled);
+                        key.expires_at = change.expires_at.or(key.expires_at);
+                        let permissions = key.permissions_json.take();
+                        key.permissions_json = change.permissions_json.or(permissions);
+                        let window = key.rate_limit_time_window;
+                        key.rate_limit_time_window = change.rate_limit_time_window.or(window);
+                        if change.rate_limit_max.is_some() {
+                            key.rate_limit_enabled = true;
+                            key.rate_limit_max = change.rate_limit_max;
+                            key.remaining = change.rate_limit_max;
+                            key.request_count = Some(0);
+                        }
+                        let metadata = key.metadata_json.take();
+                        key.metadata_json = change.metadata_json.or(metadata);
+                        key.updated_at = now;
+                        let key = key.clone();
+                        self.api_keys_by_hash.insert(key.key_hash.clone(), key);
+                    }
+                    SetUp::Agent(input) => {
+                        let link = auth_proto::AuthAgentLink {
+                            id: Uuid::new_v4(),
+                            owner_user_id: user_id,
+                            agent_user_id: input.agent_user_id,
+                            max_role: input.max_role,
+                            created_at: now,
+                        };
+                        self.agent_links.insert(link.id, link);
+                    }
+                    SetUp::SecondFactor(input) => {
+                        let factor = AuthTwoFactor {
+                            id: Uuid::new_v4(),
+                            user_id,
+                            secret_ciphertext: input.secret_ciphertext,
+                            backup_codes_hash: input.backup_codes_hash,
+                            attempt_count: input.attempt_count,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        self.two_factors.insert(user_id, factor);
+                    }
+                    SetUp::SecondFactorOn(id) => {
+                        let factor = self.two_factors.get(&user_id);
+                        factor.filter(|factor| factor.id == id).ok_or(refused)?;
+                        self.user(user_id)?.two_factor_enabled = true;
+                    }
+                    SetUp::SecondFactorOff => {
+                        self.two_factors.remove(&user_id);
+                        self.user(user_id)?.two_factor_enabled = false;
+                    }
+                    SetUp::Address(email) => self.move_to(user_id, email)?,
+                    SetUp::AddressProven(email) => {
+                        let user = self.user(user_id)?;
+                        if user.email != Some(email) {
+                            return Err(refused);
+                        }
+                        user.email_verified = true;
+                    }
+                    SetUp::Phone { number, proven } => {
+                        let user = self.user(user_id)?;
+                        user.metadata_json = crate::flows::phone_number::update_phone_metadata(
+                            &user.metadata_json,
+                            &number,
+                            proven,
+                        )?;
+                    }
+                    SetUp::Computer(device, org) => {
+                        if let Some(org) = org {
+                            self.account_orgs.entry(user_id).or_insert(org);
+                        }
+                        let held = self.devices.get(&device.id);
+                        let saved = auth_proto::AuthDevice {
+                            created_at: held.map_or(now, |held| held.created_at),
+                            last_seen_at: now,
+                            ..device
+                        };
+                        self.devices.insert(saved.id, saved);
+                    }
+                    SetUp::DeviceCode(answer) => {
+                        let yes = AuthVerification {
+                            id: Uuid::new_v4(),
+                            identifier: answer.identifier,
+                            value_hash: crate::flows::device_authorization::approved_by(user_id),
+                            expires_at: answer.expires_at,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        self.verifications.insert(yes.id, yes);
+                    }
+                    SetUp::Person(person) => {
+                        let email = person.email;
+                        self.move_to(user_id, email.clone())?;
+                        let password = person.password_hash;
+                        self.add_account(
+                            user_id,
+                            super::password_account(user_id, email, password),
+                        );
+                        if let Some(username) = &person.username {
+                            self.user_ids_by_username.insert(username.clone(), user_id);
+                        }
+                        let user = self.user(user_id)?;
+                        user.name = person.name;
+                        user.username = person.username;
+                        user.display_username = person.display_username;
+                        user.image = person.image;
+                        user.role = None;
+                        let mark = crate::flows::anonymous::mark_permanent_metadata;
+                        user.metadata_json = mark(&user.metadata_json)?;
+                        self.end_sessions_of(user_id);
+                    }
+                }
+                Ok(())
+            }
+
+            /// The account's address is `email`, not proven.
+            fn move_to(&mut self, user_id: Uuid, email: String) -> Result<(), AuthFlowError> {
+                let taken = self.user_ids_by_email.get(&email);
+                if taken.is_some_and(|id| *id != user_id) {
+                    return Err(AuthFlowError::InvalidInput("email already exists".into()));
+                }
+                self.user_ids_by_email.retain(|_, id| *id != user_id);
+                self.user_ids_by_email.insert(email.clone(), user_id);
+                let user = self.user(user_id)?;
+                user.email = Some(email);
+                user.email_verified = false;
+                Ok(())
+            }
+
+            fn remove_set_up(&mut self, user_id: Uuid, keep_password: bool) {
+                let stays = |account: &AuthAccount| {
+                    account.user_id != user_id
+                        || (keep_password && account.provider_id == super::PASSWORD_PROVIDER_ID)
+                };
+                self.accounts_by_provider
+                    .retain(|_, account| stays(account));
+                if let Some(accounts) = self.accounts_by_user.get_mut(&user_id) {
+                    accounts.retain(stays);
+                }
+                self.passkeys_by_credential_id
+                    .retain(|_, passkey| passkey.user_id != user_id);
+                self.api_keys_by_id.retain(|_, key| key.user_id != user_id);
+                self.api_keys_by_hash
+                    .retain(|_, key| key.user_id != user_id);
+                self.agent_links
+                    .retain(|_, link| link.owner_user_id != user_id);
+                self.two_factors.remove(&user_id);
+                self.devices.retain(|_, device| device.user_id != user_id);
+                self.account_orgs.remove(&user_id);
+                if let Some(user) = self.users.get_mut(&user_id) {
+                    user.metadata_json =
+                        crate::flows::phone_number::without_phone(&user.metadata_json);
+                }
+            }
+
+            fn end_sessions_of(&mut self, user_id: Uuid) {
+                self.withdraw_approvals(user_id);
+                self.end_sessions(|session| session.user_id == user_id);
+                self.end_app_devices(|row| row.user_id == user_id);
             }
 
             fn withdraw_approvals(&mut self, user_id: Uuid) {
@@ -2783,6 +3069,13 @@ pub mod email_password {
                 let inner = self.inner.lock().expect("lock memory storage");
                 let rows = inner.app_devices.iter().filter(|row| which(row));
                 rows.cloned().collect()
+            }
+
+            /// The address of `user` is proven, as if they had shown it.
+            fn proven(&self, user: &AuthUser) {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let user = inner.user(user.id).expect("the user");
+                user.email_verified = true;
             }
 
             /// Moves every rotated refresh token's exchange into the
@@ -2863,80 +3156,6 @@ pub mod email_password {
             /// "oldest first" ordering without needing timestamps to be
             /// distinct (tests move fast enough to collide on `Utc::now`).
             email_history: Vec<auth_proto::email_change::AuthEmailChange>,
-        }
-
-        impl MemoryStorage {
-            fn create_passkey(&self, input: AuthPasskeyCreate) -> Result<(), AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                if inner
-                    .passkeys_by_credential_id
-                    .contains_key(&input.credential_id)
-                {
-                    return Err(AuthFlowError::InvalidInput(
-                        "passkey credential already exists".into(),
-                    ));
-                }
-                let passkey = AuthPasskey {
-                    id: Uuid::new_v4(),
-                    name: input.name,
-                    user_id: input.user_id,
-                    public_key: input.public_key,
-                    credential_id: input.credential_id,
-                    counter: input.counter,
-                    device_type: input.device_type,
-                    backed_up: input.backed_up,
-                    transports: input.transports,
-                    created_at: Utc::now(),
-                };
-                inner
-                    .passkeys_by_credential_id
-                    .insert(passkey.credential_id.clone(), passkey);
-                Ok(())
-            }
-
-            fn create_agent_link(&self, input: auth_proto::AuthAgentLinkCreate) {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let link = auth_proto::AuthAgentLink {
-                    id: Uuid::new_v4(),
-                    owner_user_id: input.owner_user_id,
-                    agent_user_id: input.agent_user_id,
-                    max_role: input.max_role,
-                    created_at: Utc::now(),
-                };
-                inner.agent_links.insert(link.id, link);
-            }
-
-            fn create_two_factor(&self, input: AuthTwoFactorCreate) {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let now = Utc::now();
-                let two_factor = AuthTwoFactor {
-                    id: Uuid::new_v4(),
-                    user_id: input.user_id,
-                    secret_ciphertext: input.secret_ciphertext,
-                    backup_codes_hash: input.backup_codes_hash,
-                    attempt_count: input.attempt_count,
-                    created_at: now,
-                    updated_at: now,
-                };
-                inner.two_factors.insert(two_factor.user_id, two_factor);
-            }
-
-            fn upsert_device(&self, device: auth_proto::AuthDevice) {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let now = Utc::now();
-                let held = inner.devices.get(&device.id);
-                let saved = auth_proto::AuthDevice {
-                    created_at: held.map_or(now, |held| held.created_at),
-                    last_seen_at: now,
-                    ..device
-                };
-                inner.devices.insert(saved.id, saved);
-            }
-
-            fn claim_account_org(&self, org: auth_proto::AuthAccountOrg) {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                inner.account_orgs.entry(org.user_id).or_insert(org);
-            }
         }
 
         #[async_trait]
@@ -3074,36 +3293,6 @@ pub mod email_password {
                 Ok(user.clone())
             }
 
-            async fn update_user_email(
-                &self,
-                user_id: Uuid,
-                email: String,
-                email_verified: bool,
-            ) -> Result<AuthUser, AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let old_email = inner
-                    .users
-                    .get(&user_id)
-                    .and_then(|user| user.email.clone());
-                if let Some(existing_id) = inner.user_ids_by_email.get(&email)
-                    && *existing_id != user_id
-                {
-                    return Err(AuthFlowError::InvalidInput("email already exists".into()));
-                }
-                if let Some(old_email) = old_email {
-                    inner.user_ids_by_email.remove(&old_email);
-                }
-                inner.user_ids_by_email.insert(email.clone(), user_id);
-                let user = inner
-                    .users
-                    .get_mut(&user_id)
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
-                user.email = Some(email);
-                user.email_verified = email_verified;
-                user.updated_at = Utc::now();
-                Ok(user.clone())
-            }
-
             async fn record_email_change(
                 &self,
                 user_id: Uuid,
@@ -3160,7 +3349,6 @@ pub mod email_password {
                 username: Option<String>,
                 display_username: Option<String>,
                 image: Option<String>,
-                metadata_json: Option<String>,
             ) -> Result<AuthUser, AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
                 let old_username = inner
@@ -3193,44 +3381,8 @@ pub mod email_password {
                 user.username = username;
                 user.display_username = display_username;
                 user.image = image;
-                if let Some(metadata_json) = metadata_json {
-                    user.metadata_json = metadata_json;
-                }
                 user.updated_at = Utc::now();
                 Ok(user.clone())
-            }
-
-            async fn create_account(
-                &self,
-                input: AuthAccountCreate,
-            ) -> Result<AuthAccount, AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let now = Utc::now();
-                let account = AuthAccount {
-                    id: Uuid::new_v4(),
-                    account_id: input.account_id,
-                    provider_id: input.provider_id,
-                    user_id: input.user_id,
-                    access_token_ciphertext: input.access_token_ciphertext,
-                    refresh_token_ciphertext: input.refresh_token_ciphertext,
-                    id_token_ciphertext: input.id_token_ciphertext,
-                    access_token_expires_at: input.access_token_expires_at,
-                    refresh_token_expires_at: input.refresh_token_expires_at,
-                    scope: input.scope,
-                    password_hash: input.password_hash,
-                    created_at: now,
-                    updated_at: now,
-                };
-                inner
-                    .accounts_by_user
-                    .entry(account.user_id)
-                    .or_default()
-                    .push(account.clone());
-                inner.accounts_by_provider.insert(
-                    (account.provider_id.clone(), account.account_id.clone()),
-                    account.clone(),
-                );
-                Ok(account)
             }
 
             async fn set_user_metadata(
@@ -3251,87 +3403,52 @@ pub mod email_password {
                 Ok(user.clone())
             }
 
-            async fn set_up(&self, session: Uuid, what: SetUp) -> Result<(), AuthFlowError> {
-                let session = self.find_session_by_id(session).await?;
-                let session = session
-                    .filter(|session| session.active && session.expires_at > Utc::now())
-                    .ok_or(AuthFlowError::SessionExpired)?;
-                let user = self.find_user_by_id(session.user_id).await?;
-                let user = user.ok_or(AuthFlowError::SessionExpired)?;
-                what.allowed(&user)?;
-                match what {
-                    SetUp::LinkedAccount(input) => self.create_account(input).await.map(|_| ()),
-                    SetUp::Password(hash) => self.update_password_hash(user.id, hash).await,
-                    SetUp::Passkey(input) => self.create_passkey(input),
-                    SetUp::ApiKey(input) => self.create_api_key(input).await.map(|_| ()),
-                    SetUp::Agent(input) => {
-                        self.create_agent_link(input);
-                        Ok(())
-                    }
-                    SetUp::SecondFactor(input) => {
-                        self.create_two_factor(input);
-                        Ok(())
-                    }
-                    SetUp::SecondFactorOn => self.set_user_two_factor_enabled(user.id, true).await,
-                    SetUp::Address(email) => self
-                        .update_user_email(user.id, email, false)
-                        .await
-                        .map(|_| ()),
-                    SetUp::Phone { number, proven } => {
-                        let mut inner = self.inner.lock().expect("lock memory storage");
-                        let user = inner.users.get_mut(&user.id).expect("the user");
-                        user.metadata_json = crate::flows::phone_number::update_phone_metadata(
-                            &user.metadata_json,
-                            &number,
-                            proven,
-                        )?;
-                        Ok(())
-                    }
-                    SetUp::Computer(device, org) => {
-                        if let Some(org) = org {
-                            self.claim_account_org(org);
-                        }
-                        self.upsert_device(device);
-                        Ok(())
-                    }
-                }
+            async fn create_user_with(
+                &self,
+                user: AuthUserCreate,
+                way: AuthAccountCreate,
+            ) -> Result<AuthUser, AuthFlowError> {
+                let user = self.create_user(user).await?;
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                inner.add_account(user.id, way);
+                Ok(user)
             }
 
-            async fn still_lets_in(
+            async fn create_user_account_session(
                 &self,
-                session: Uuid,
-                way: &WayUsed,
-            ) -> Result<bool, AuthFlowError> {
-                let Some(found) = self.find_session_by_id(session).await? else {
-                    return Ok(false);
-                };
-                let user_id = found.user_id;
-                let is_there = match way {
-                    WayUsed::Password(hash) => self
-                        .find_password_account_by_user_id(user_id)
-                        .await?
-                        .is_some_and(|account| account.password_hash.as_ref() == Some(hash)),
-                    WayUsed::LinkedAccount {
-                        provider_id,
-                        account_id,
-                    } => self
-                        .find_account_by_provider_account(provider_id, account_id)
-                        .await?
-                        .is_some_and(|account| account.user_id == user_id),
-                    WayUsed::Passkey(id) => self
-                        .find_passkey_by_credential_id(id)
-                        .await?
-                        .is_some_and(|passkey| passkey.user_id == user_id),
-                    WayUsed::Phone(number) => {
-                        self.find_user_by_id(user_id).await?.is_some_and(|user| {
-                            crate::flows::phone_number::user_phone_number_proven(&user, number)
-                        })
+                user: AuthUserCreate,
+                way: AuthAccountCreate,
+                session: AuthSessionCreate,
+            ) -> Result<(AuthUser, AuthSession), AuthFlowError> {
+                let user = self.create_user_with(user, way).await?;
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let session = inner.add_session(user.id, session);
+                Ok((user, session))
+            }
+
+            async fn set_up(&self, by: By, what: SetUp) -> Result<(), AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let user_id = match by {
+                    By::Session(id) => {
+                        let session = inner.stands(id);
+                        session.ok_or(AuthFlowError::SessionExpired)?.user_id
                     }
+                    By::Address { user_id, email } => {
+                        let user = inner.user(user_id)?;
+                        if !user.email_verified || user.email != Some(email) {
+                            return Err(AuthFlowError::InvalidCredentials);
+                        }
+                        user_id
+                    }
+                    By::Operator(user_id) => user_id,
                 };
-                if !is_there {
-                    self.deactivate_session_by_id(session).await?;
-                }
-                Ok(is_there)
+                what.allowed(inner.user(user_id)?)?;
+                inner.set_up(user_id, what)
+            }
+
+            async fn ways_in(&self, user_id: Uuid) -> Result<WaysIn, AuthFlowError> {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                inner.ways_in(user_id)
             }
 
             async fn find_account_by_provider_account(
@@ -3479,53 +3596,55 @@ pub mod email_password {
                 Ok(updated)
             }
 
-            async fn update_password_hash(
-                &self,
-                user_id: Uuid,
-                password_hash: String,
-            ) -> Result<(), AuthFlowError> {
-                if let Some(account) = self
-                    .inner
-                    .lock()
-                    .expect("lock memory storage")
-                    .accounts_by_user
-                    .get_mut(&user_id)
-                    .and_then(|accounts| {
-                        accounts
-                            .iter_mut()
-                            .find(|account| account.provider_id == super::PASSWORD_PROVIDER_ID)
-                    })
-                {
-                    account.password_hash = Some(password_hash);
-                    account.updated_at = Utc::now();
-                    Ok(())
-                } else {
-                    Err(AuthFlowError::InvalidCredentials)
-                }
-            }
-
             async fn create_session(
                 &self,
                 input: AuthSessionCreate,
+                why: Because,
             ) -> Result<AuthSession, AuthFlowError> {
+                let refused = AuthFlowError::InvalidCredentials;
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                let now = Utc::now();
-                let session = AuthSession {
-                    id: Uuid::new_v4(),
-                    user_id: input.user_id,
-                    token_hash: input.token_hash,
-                    expires_at: input.expires_at,
-                    ip_address: input.ip_address,
-                    user_agent: input.user_agent,
-                    impersonated_by: input.impersonated_by,
-                    active_organization_id: input.active_organization_id,
-                    active: input.active,
-                    created_at: now,
-                    updated_at: now,
-                };
-                inner
-                    .sessions_by_token_hash
-                    .insert(session.token_hash.clone(), session.clone());
+                let user = inner.user(input.user_id)?.clone();
+                if !matches!(why, Because::Admin(_)) && super::is_banned(&user) {
+                    return Err(AuthFlowError::PermissionDenied);
+                }
+                let mut login = None;
+                match why {
+                    Because::Way(way) if inner.has(&user, &way) => {}
+                    Because::Guest
+                        if user.email.is_none() && inner.ways_in(user.id)?.is_empty() => {}
+                    Because::Way(_) | Because::Guest => return Err(refused),
+                    Because::Admin(session) => {
+                        inner.stands(session).ok_or(AuthFlowError::SessionExpired)?;
+                    }
+                    Because::SignedIn { session, sign_in } => {
+                        inner
+                            .stands(session)
+                            .filter(|session| session.user_id == user.id)
+                            .ok_or(AuthFlowError::SessionExpired)?;
+                        login = inner.logins.get(&session).cloned();
+                        if let Some(login) = &mut login {
+                            login.sign_in = Some(sign_in);
+                        }
+                    }
+                    Because::DeviceCode(answered) => {
+                        let yes = crate::flows::device_authorization::approved_by(user.id);
+                        let before = inner.verifications.len();
+                        inner.verifications.retain(|_, answer| {
+                            answer.identifier != answered || answer.value_hash != yes
+                        });
+                        if inner.verifications.len() == before {
+                            return Err(refused);
+                        }
+                    }
+                }
+                let session = inner.add_session(user.id, input);
+                if let Some(login) = login {
+                    let login = auth_proto::AuthLogin {
+                        session_id: session.id,
+                        ..login
+                    };
+                    inner.logins.insert(session.id, login);
+                }
                 Ok(session)
             }
 
@@ -3583,10 +3702,7 @@ pub mod email_password {
                 Ok(())
             }
 
-            async fn activate_session_by_token_hash(
-                &self,
-                token_hash: &str,
-            ) -> Result<(), AuthFlowError> {
+            async fn finish_sign_in(&self, token_hash: &str) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
                 let session = inner.sessions_by_token_hash.get_mut(token_hash);
                 let session = session.ok_or(AuthFlowError::SessionExpired)?;
@@ -3622,9 +3738,7 @@ pub mod email_password {
                 user_id: Uuid,
             ) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                inner.withdraw_approvals(user_id);
-                inner.end_sessions(|session| session.user_id == user_id);
-                inner.end_app_devices(|row| row.user_id == user_id);
+                inner.end_sessions_of(user_id);
                 Ok(())
             }
 
@@ -3632,46 +3746,53 @@ pub mod email_password {
                 &self,
                 user_id: Uuid,
                 email: &str,
-                keep_password: bool,
+                earlier: Earlier,
             ) -> Result<bool, AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                let user = inner
-                    .users
-                    .get_mut(&user_id)
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
+                let user = inner.user(user_id)?.clone();
                 let theirs = user.email.as_deref() == Some(email);
                 if user.email_verified || user.two_factor_enabled || !theirs {
                     return Ok(false);
                 }
-                user.email_verified = true;
-                user.metadata_json = crate::flows::phone_number::without_phone(&user.metadata_json);
-                let stays = |account: &AuthAccount| {
-                    account.user_id != user_id
-                        || (keep_password && account.provider_id == "credential")
-                };
-                inner
-                    .accounts_by_provider
-                    .retain(|_, account| stays(account));
-                if let Some(accounts) = inner.accounts_by_user.get_mut(&user_id) {
-                    accounts.retain(|account| stays(account));
+                match earlier {
+                    Earlier::Unasked => {
+                        if !inner.ways_in(user_id)?.is_empty() {
+                            return Ok(false);
+                        }
+                    }
+                    Earlier::Keep(hash) => {
+                        if !inner.has(&user, &WayUsed::Password(hash)) {
+                            return Err(AuthFlowError::InvalidCredentials);
+                        }
+                    }
+                    Earlier::Remove => {
+                        inner.remove_set_up(user_id, false);
+                        inner.end_sessions_of(user_id);
+                    }
                 }
-                inner
-                    .passkeys_by_credential_id
-                    .retain(|_, passkey| passkey.user_id != user_id);
-                inner.api_keys_by_id.retain(|_, key| key.user_id != user_id);
-                inner
-                    .api_keys_by_hash
-                    .retain(|_, key| key.user_id != user_id);
-                inner
-                    .agent_links
-                    .retain(|_, link| link.owner_user_id != user_id);
-                inner.two_factors.remove(&user_id);
-                inner.devices.retain(|_, device| device.user_id != user_id);
-                inner.account_orgs.remove(&user_id);
-                inner.withdraw_approvals(user_id);
-                inner.end_sessions(|session| session.user_id == user_id);
-                inner.end_app_devices(|row| row.user_id == user_id);
+                inner.user(user_id)?.email_verified = true;
                 Ok(true)
+            }
+
+            async fn reset_password(&self, reset: PasswordReset) -> Result<(), AuthFlowError> {
+                let user_id = reset.user_id;
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let user = inner.user(user_id)?.clone();
+                let link = inner.verifications.remove(&reset.link);
+                if link.is_none() || user.email != Some(reset.email) {
+                    return Err(AuthFlowError::InvalidCredentials);
+                }
+                inner.put_password(user_id, reset.password_hash);
+                if !user.email_verified && !user.two_factor_enabled {
+                    let beside = inner.ways_in(user_id)?.beside_password();
+                    if reset.before == Some(SetUpBefore::Remove) {
+                        inner.remove_set_up(user_id, true);
+                    }
+                    inner.user(user_id)?.email_verified =
+                        reset.before.is_some() || beside.is_empty();
+                }
+                inner.end_sessions_of(user_id);
+                Ok(())
             }
 
             async fn create_verification(
@@ -3788,53 +3909,6 @@ pub mod email_password {
                 }
             }
 
-            async fn mark_email_verified(
-                &self,
-                user_id: Uuid,
-                email: &str,
-            ) -> Result<(), AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let user = inner
-                    .users
-                    .get_mut(&user_id)
-                    .filter(|user| user.email.as_deref() == Some(email))
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
-                user.email_verified = true;
-                user.updated_at = Utc::now();
-                Ok(())
-            }
-
-            async fn create_api_key(
-                &self,
-                input: AuthApiKeyCreate,
-            ) -> Result<AuthApiKey, AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let now = Utc::now();
-                let api_key = AuthApiKey {
-                    id: Uuid::new_v4(),
-                    name: input.name,
-                    prefix: input.prefix,
-                    key_hash: input.key_hash,
-                    user_id: input.user_id,
-                    enabled: input.enabled,
-                    rate_limit_enabled: input.rate_limit_enabled,
-                    rate_limit_time_window: input.rate_limit_time_window,
-                    rate_limit_max: input.rate_limit_max,
-                    request_count: input.request_count,
-                    remaining: input.remaining,
-                    expires_at: input.expires_at,
-                    permissions_json: input.permissions_json,
-                    metadata_json: input.metadata_json,
-                    created_at: now,
-                    updated_at: now,
-                };
-                inner
-                    .api_keys_by_hash
-                    .insert(api_key.key_hash.clone(), api_key.clone());
-                inner.api_keys_by_id.insert(api_key.id, api_key.clone());
-                Ok(api_key)
-            }
-
             async fn find_api_key_by_hash(
                 &self,
                 key_hash: &str,
@@ -3876,54 +3950,6 @@ pub mod email_password {
                     .collect())
             }
 
-            async fn update_api_key(
-                &self,
-                id: Uuid,
-                name: Option<String>,
-                enabled: Option<bool>,
-                expires_at: Option<DateTime<Utc>>,
-                permissions_json: Option<String>,
-                rate_limit_time_window: Option<i64>,
-                rate_limit_max: Option<i64>,
-                metadata_json: Option<String>,
-            ) -> Result<AuthApiKey, AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let api_key = inner
-                    .api_keys_by_id
-                    .get_mut(&id)
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
-                if let Some(name) = name {
-                    api_key.name = Some(name);
-                }
-                if let Some(enabled) = enabled {
-                    api_key.enabled = enabled;
-                }
-                if expires_at.is_some() {
-                    api_key.expires_at = expires_at;
-                }
-                if permissions_json.is_some() {
-                    api_key.permissions_json = permissions_json;
-                }
-                if rate_limit_time_window.is_some() {
-                    api_key.rate_limit_time_window = rate_limit_time_window;
-                }
-                if rate_limit_max.is_some() {
-                    api_key.rate_limit_enabled = true;
-                    api_key.rate_limit_max = rate_limit_max;
-                    api_key.remaining = rate_limit_max;
-                    api_key.request_count = Some(0);
-                }
-                if metadata_json.is_some() {
-                    api_key.metadata_json = metadata_json;
-                }
-                api_key.updated_at = Utc::now();
-                let updated = api_key.clone();
-                if let Some(by_hash) = inner.api_keys_by_hash.get_mut(&updated.key_hash) {
-                    *by_hash = updated.clone();
-                }
-                Ok(updated)
-            }
-
             async fn delete_api_key(&self, id: Uuid) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
                 if let Some(api_key) = inner.api_keys_by_id.remove(&id) {
@@ -3955,18 +3981,14 @@ pub mod email_password {
                 Ok(())
             }
 
-            async fn set_api_key_enabled(
-                &self,
-                id: Uuid,
-                enabled: bool,
-            ) -> Result<(), AuthFlowError> {
+            async fn disable_api_key(&self, id: Uuid) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
                 let key_hash = {
                     let api_key = inner
                         .api_keys_by_id
                         .get_mut(&id)
                         .ok_or(AuthFlowError::InvalidCredentials)?;
-                    api_key.enabled = enabled;
+                    api_key.enabled = false;
                     api_key.updated_at = Utc::now();
                     api_key.key_hash.clone()
                 };
@@ -4519,31 +4541,36 @@ pub mod email_password {
             async fn renew_session(
                 &self,
                 from: Uuid,
-                to: Uuid,
+                new: AuthSessionCreate,
                 again: AuthVerificationCreate,
-            ) -> Result<bool, AuthFlowError> {
-                {
+            ) -> Result<Option<AuthSession>, AuthFlowError> {
+                let new = {
                     let mut inner = self.inner.lock().expect("lock memory storage");
-                    let Some(new) = inner.successor(from, to) else {
-                        return Ok(false);
+                    let Some(old) = inner.stands(from) else {
+                        return Ok(None);
                     };
+                    if old.impersonated_by.is_none() && super::is_banned(inner.user(old.user_id)?) {
+                        return Err(AuthFlowError::PermissionDenied);
+                    }
+                    let new = inner.add_session(old.user_id, new);
                     if let Some(login) = inner.logins.get(&from).cloned() {
                         let login = auth_proto::AuthLogin {
-                            session_id: to,
+                            session_id: new.id,
                             ..login
                         };
-                        inner.logins.insert(to, login);
+                        inner.logins.insert(new.id, login);
                     }
                     for row in &mut inner.app_devices {
                         if row.session_id == from && row.ended_at.is_none() {
-                            row.session_id = to;
+                            row.session_id = new.id;
                             row.login_ends_at = new.expires_at;
                         }
                     }
                     inner.end_sessions(|session| session.id == from);
-                }
+                    new
+                };
                 self.create_verification(again).await?;
-                Ok(true)
+                Ok(Some(new))
             }
 
             async fn record_login(
@@ -4553,27 +4580,6 @@ pub mod email_password {
                 let mut inner = self.inner.lock().expect("lock memory storage");
                 inner.logins.insert(login.session_id, login);
                 Ok(())
-            }
-
-            async fn carry_login(
-                &self,
-                from: Uuid,
-                to: Uuid,
-                sign_in: &str,
-            ) -> Result<bool, AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                if inner.successor(from, to).is_none() {
-                    return Ok(false);
-                }
-                if let Some(login) = inner.logins.get(&from).cloned() {
-                    let login = auth_proto::AuthLogin {
-                        session_id: to,
-                        sign_in: Some(sign_in.to_owned()),
-                        ..login
-                    };
-                    inner.logins.insert(to, login);
-                }
-                Ok(true)
             }
 
             async fn find_login(
@@ -4981,15 +4987,6 @@ pub mod email_password {
                     .cloned())
             }
 
-            async fn delete_two_factor(&self, user_id: Uuid) -> Result<(), AuthFlowError> {
-                self.inner
-                    .lock()
-                    .expect("lock memory storage")
-                    .two_factors
-                    .remove(&user_id);
-                Ok(())
-            }
-
             async fn update_two_factor_backup_codes(
                 &self,
                 user_id: Uuid,
@@ -5029,21 +5026,6 @@ pub mod email_password {
                     .expect("lock memory storage")
                     .two_factor_attempts
                     .remove(&user_id);
-                Ok(())
-            }
-
-            async fn set_user_two_factor_enabled(
-                &self,
-                user_id: Uuid,
-                enabled: bool,
-            ) -> Result<(), AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let user = inner
-                    .users
-                    .get_mut(&user_id)
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
-                user.two_factor_enabled = enabled;
-                user.updated_at = Utc::now();
                 Ok(())
             }
         }
@@ -6009,11 +5991,9 @@ pub mod email_password {
                 .expect("remove");
 
             // Claim: the caller's address is the entitlement, once proven.
-            band.auth
-                .storage
-                .mark_email_verified(outsider.id, &outsider.email)
-                .await
-                .expect("prove the address");
+            let address = SetUp::AddressProven(outsider.email.clone());
+            let proven = band.auth.storage.set_up(By::Operator(outsider.id), address);
+            proven.await.expect("prove the address");
             let named = band
                 .invite(&band.owner.app, &outsider.email)
                 .await
@@ -6906,10 +6886,7 @@ pub mod email_password {
                 Err(AuthFlowError::VerificationRequired)
             ));
 
-            auth.storage
-                .mark_email_verified(bundle.user.id, bundle.user.email.as_deref().unwrap())
-                .await
-                .expect("mark verified");
+            auth.storage.proven(&bundle.user);
             auth.sign_in_email_password(SignInEmailPassword {
                 email: "user@example.com".into(),
                 password: "correct horse battery staple".into(),
@@ -9553,13 +9530,7 @@ pub mod email_password {
                 })
                 .await
                 .expect("create local user");
-            auth.storage
-                .mark_email_verified(
-                    verified_local.user.id,
-                    verified_local.user.email.as_deref().unwrap(),
-                )
-                .await
-                .expect("mark local verified");
+            auth.storage.proven(&verified_local.user);
             let linked = auth
                 .one_tap_callback(OneTapCallback {
                     id_token: one_tap_id_token(
@@ -10484,10 +10455,8 @@ pub mod email_password {
         }
 
         /// `person`'s address is proven.
-        async fn prove(auth: &ArchitectAuth<MemoryStorage>, person: &AuthSessionBundle) {
-            let email = person.user.email.clone().expect("an address");
-            let proven = auth.storage.mark_email_verified(person.user.id, &email);
-            proven.await.expect("prove the address");
+        fn prove(auth: &ArchitectAuth<MemoryStorage>, person: &AuthSessionBundle) {
+            auth.storage.proven(&person.user);
         }
 
         /// Register a passkey the way a browser would.
@@ -10622,7 +10591,7 @@ pub mod email_password {
             let auth = passkey_auth();
             let person = user(&auth, "ada@example.com").await;
             confirm(&auth, &person.token).await;
-            prove(&auth, &person).await;
+            prove(&auth, &person);
             let enrollment = auth
                 .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
                     session_token: person.token.clone(),
@@ -10998,7 +10967,12 @@ pub mod email_password {
                 .await
                 .expect("create passkey-only user");
             let session = auth
-                .issue_session(user.clone(), None, None, None, None)
+                .issue_session(
+                    user.clone(),
+                    Because::Way(WayUsed::Address("passkey@example.com".into())),
+                    None,
+                    None,
+                )
                 .await
                 .expect("issue passkey-only setup session");
             let mut authenticator = authenticator();
@@ -11015,19 +10989,10 @@ pub mod email_password {
                 .await;
             assert!(matches!(rejected, Err(AuthFlowError::InvalidInput(_))));
 
+            let password =
+                super::password_account(user.id, "passkey@example.com".into(), "a hash".into());
             auth.storage
-                .create_account(AuthAccountCreate {
-                    account_id: "passkey@example.com".into(),
-                    provider_id: super::PASSWORD_PROVIDER_ID.into(),
-                    user_id: user.id,
-                    access_token_ciphertext: None,
-                    refresh_token_ciphertext: None,
-                    id_token_ciphertext: None,
-                    access_token_expires_at: None,
-                    refresh_token_expires_at: None,
-                    scope: None,
-                    password_hash: Some("existing-password-hash".into()),
-                })
+                .set_up(By::Operator(user.id), SetUp::LinkedAccount(password))
                 .await
                 .expect("add password credential");
             auth.delete_passkey(DeletePasskey {
@@ -11332,7 +11297,12 @@ pub mod email_password {
                 .await
                 .expect("create admin");
             let admin_session = auth
-                .issue_session(admin, None, None, None, None)
+                .issue_session(
+                    admin,
+                    Because::Way(WayUsed::Address("admin@example.com".into())),
+                    None,
+                    None,
+                )
                 .await
                 .expect("issue admin session");
             let cleanup = auth
@@ -11807,7 +11777,7 @@ pub mod email_password {
             let person = user(&auth, "ada@example.com").await;
 
             confirm(&auth, &person.token).await;
-            prove(&auth, &person).await;
+            prove(&auth, &person);
             let enrollment = auth
                 .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
                     session_token: person.token.clone(),
@@ -11896,7 +11866,7 @@ pub mod email_password {
             let auth = auth();
             let person = user(&auth, "ada@example.com").await;
             confirm(&auth, &person.token).await;
-            prove(&auth, &person).await;
+            prove(&auth, &person);
             let enrollment = auth
                 .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
                     session_token: person.token.clone(),
@@ -11959,7 +11929,7 @@ pub mod email_password {
             let auth = auth();
             let person = user(&auth, "ada@example.com").await;
             confirm(&auth, &person.token).await;
-            prove(&auth, &person).await;
+            prove(&auth, &person);
             let enrollment = auth
                 .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
                     session_token: person.token.clone(),
@@ -13701,7 +13671,7 @@ pub mod email_password {
             let totp = test_totp(secret);
 
             confirm(&auth, &bundle.token).await;
-            prove(&auth, &bundle).await;
+            prove(&auth, &bundle);
             auth.start_two_factor_setup(StartTwoFactorSetup {
                 session_token: bundle.token.clone(),
                 secret_ciphertext: secret.into(),
@@ -13800,7 +13770,7 @@ pub mod email_password {
             let code = test_totp(secret).generate_current().expect("generate totp");
 
             confirm(&auth, &bundle.token).await;
-            prove(&auth, &bundle).await;
+            prove(&auth, &bundle);
             auth.start_two_factor_setup(StartTwoFactorSetup {
                 session_token: bundle.token.clone(),
                 secret_ciphertext: secret.into(),
@@ -13922,6 +13892,7 @@ pub mod email_otp {
     use super::email_password::normalize_email;
     use crate::first_proof::Holder;
     use crate::guesses::{CODES, SENT_CODES};
+    use crate::storage::WayUsed;
     use crate::{
         ArchitectAuth, AuthStorage, EmailOtpVerification, SendEmailOtp, VerificationToken,
         VerifyEmailOtp,
@@ -13996,7 +13967,7 @@ pub mod email_otp {
             } else {
                 self.storage
                     .create_user(AuthUserCreate {
-                        email: Some(canonical_email),
+                        email: Some(canonical_email.clone()),
                         name: None,
                         email_verified: true,
                         image: None,
@@ -14015,6 +13986,7 @@ pub mod email_otp {
             self.forgive(guess).await?;
 
             if input.create_session {
+                let way = WayUsed::Address(canonical_email);
                 let user = match self.holder(user.clone()).await? {
                     Holder::Known(user) => user,
                     Holder::Asked(ticket) => {
@@ -14026,21 +13998,8 @@ pub mod email_otp {
                         });
                     }
                 };
-                let second_factor_pending = user.two_factor_enabled;
                 let bundle = self
-                    .issue_login(
-                        user,
-                        input.ip_address,
-                        input.user_agent,
-                        // r[impl auth.twofactor.signin-required]
-                        // Inactive when a second factor is owed, exactly as
-                        // the password path does. Every one of these routes
-                        // used to issue an ACTIVE session, so enabling
-                        // two-factor protected the password form and
-                        // nothing else — a code, a link, a passkey or a
-                        // social button all walked straight past it.
-                        !second_factor_pending,
-                    )
+                    .issue_login(user, way, input.ip_address, input.user_agent)
                     .await?;
                 let bundle = record_last_login_method(self, bundle, "email-otp").await?;
                 Ok(EmailOtpVerification {
@@ -14088,7 +14047,7 @@ pub mod phone_number {
         config::SmsProvider,
         crypto::{generate_token, hash_token},
         flows::last_login_method::{record_last_login_method, with_metadata},
-        storage::{SetUp, WayUsed},
+        storage::{By, SetUp, WayUsed},
     };
 
     const PHONE_OTP_TTL_SECONDS: i64 = 300;
@@ -14155,24 +14114,10 @@ pub mod phone_number {
             };
 
             if input.create_session {
-                let second_factor_pending = user.two_factor_enabled;
-                let bundle = self
-                    .issue_login(
-                        user,
-                        input.ip_address,
-                        input.user_agent,
-                        // r[impl auth.twofactor.signin-required]
-                        // Inactive when a second factor is owed, exactly as
-                        // the password path does. Every one of these routes
-                        // used to issue an ACTIVE session, so enabling
-                        // two-factor protected the password form and
-                        // nothing else — a code, a link, a passkey or a
-                        // social button all walked straight past it.
-                        !second_factor_pending,
-                    )
-                    .await?;
                 let way = WayUsed::Phone(phone_number.clone());
-                let bundle = self.still_the_way(bundle, way).await?;
+                let bundle = self
+                    .issue_login(user, way, input.ip_address, input.user_agent)
+                    .await?;
                 let bundle = record_last_login_method(self, bundle, "phone-number").await?;
                 Ok(PhoneNumberVerification {
                     user: bundle.user,
@@ -14278,7 +14223,7 @@ pub mod phone_number {
             proven: bool,
         ) -> Result<AuthUser, AuthFlowError> {
             let phone = SetUp::Phone { number, proven };
-            self.storage.set_up(session.id, phone).await?;
+            self.storage.set_up(By::Session(session.id), phone).await?;
             let user = self.storage.find_user_by_id(session.user_id).await?;
             user.ok_or(AuthFlowError::InvalidCredentials)
         }
@@ -14408,7 +14353,7 @@ pub mod siwe {
     use auth_proto::{AuthAccountCreate, AuthFlowError, AuthSessionBundle, AuthUserCreate};
     use chrono::Utc;
 
-    use crate::storage::{SetUp, WayUsed};
+    use crate::storage::{By, SetUp, WayUsed};
     use crate::{
         ArchitectAuth, AuthStorage, CreateSiweNonce, CurrentSession, LinkSiweAddress,
         VerificationToken, VerifySiweMessage,
@@ -14475,60 +14420,30 @@ pub mod siwe {
                 if !self.config.siwe.signup_enabled {
                     return Err(AuthFlowError::InvalidCredentials);
                 }
-                let user = self
-                    .storage
-                    .create_user(AuthUserCreate {
-                        email: None,
-                        name: None,
-                        email_verified: false,
-                        image: None,
-                        username: None,
-                        display_username: None,
-                        two_factor_enabled: false,
-                        role: None,
-                        banned: false,
-                        ban_reason: None,
-                        ban_expires: None,
-                        metadata_json: format!(r#"{{"siwe_address":"{address}"}}"#),
-                    })
-                    .await?;
-                self.storage
-                    .create_account(AuthAccountCreate {
-                        account_id: address.clone(),
-                        provider_id: SIWE_PROVIDER_ID.into(),
-                        user_id: user.id,
-                        access_token_ciphertext: None,
-                        refresh_token_ciphertext: None,
-                        id_token_ciphertext: None,
-                        access_token_expires_at: None,
-                        refresh_token_expires_at: None,
-                        scope: None,
-                        password_hash: None,
-                    })
-                    .await?;
-                user
+                let new = AuthUserCreate {
+                    email: None,
+                    name: None,
+                    email_verified: false,
+                    image: None,
+                    username: None,
+                    display_username: None,
+                    two_factor_enabled: false,
+                    role: None,
+                    banned: false,
+                    ban_reason: None,
+                    ban_expires: None,
+                    metadata_json: format!(r#"{{"siwe_address":"{address}"}}"#),
+                };
+                let wallet = siwe_account(uuid::Uuid::nil(), address.clone());
+                self.storage.create_user_with(new, wallet).await?
             };
-            let second_factor_pending = user.two_factor_enabled;
-            let bundle = self
-                .issue_login(
-                    user,
-                    input.ip_address,
-                    input.user_agent,
-                    // r[impl auth.twofactor.signin-required]
-                    // Inactive when a second factor is owed, exactly as
-                    // the password path does. Every one of these routes
-                    // used to issue an ACTIVE session, so enabling
-                    // two-factor protected the password form and
-                    // nothing else — a code, a link, a passkey or a
-                    // social button all walked straight past it.
-                    !second_factor_pending,
-                )
-                .await?;
             let way = WayUsed::LinkedAccount {
                 provider_id: SIWE_PROVIDER_ID.into(),
                 account_id: address,
             };
-            let bundle = self.still_the_way(bundle, way).await?;
+            let bundle = self
+                .issue_login(user, way, input.ip_address, input.user_agent)
+                .await?;
             record_last_login_method(self, bundle, "siwe").await
         }
 
@@ -14553,20 +14468,9 @@ pub mod siwe {
                     "siwe address already linked".into(),
                 ));
             }
-            let account = AuthAccountCreate {
-                account_id: parsed.address,
-                provider_id: SIWE_PROVIDER_ID.into(),
-                user_id: bundle.user.id,
-                access_token_ciphertext: None,
-                refresh_token_ciphertext: None,
-                id_token_ciphertext: None,
-                access_token_expires_at: None,
-                refresh_token_expires_at: None,
-                scope: None,
-                password_hash: None,
-            };
+            let wallet = siwe_account(bundle.user.id, parsed.address);
             self.storage
-                .set_up(bundle.session.id, SetUp::LinkedAccount(account))
+                .set_up(By::Session(bundle.session.id), SetUp::LinkedAccount(wallet))
                 .await
         }
 
@@ -14592,6 +14496,22 @@ pub mod siwe {
             }
             self.storage.delete_verification(verification.id).await?;
             Ok(parsed)
+        }
+    }
+
+    /// The wallet of an account, as it is kept.
+    fn siwe_account(user_id: uuid::Uuid, address: String) -> AuthAccountCreate {
+        AuthAccountCreate {
+            account_id: address,
+            provider_id: SIWE_PROVIDER_ID.into(),
+            user_id,
+            access_token_ciphertext: None,
+            refresh_token_ciphertext: None,
+            id_token_ciphertext: None,
+            access_token_expires_at: None,
+            refresh_token_expires_at: None,
+            scope: None,
+            password_hash: None,
         }
     }
 
@@ -14948,6 +14868,7 @@ pub mod magic_link {
 
     use super::email_password::normalize_email;
     use crate::first_proof::Holder;
+    use crate::storage::WayUsed;
     use crate::{
         ArchitectAuth, AuthStorage, MagicLinkToken, MagicLinkVerification, SendMagicLink,
         VerifyMagicLink,
@@ -15030,7 +14951,7 @@ pub mod magic_link {
             } else {
                 self.storage
                     .create_user(AuthUserCreate {
-                        email: Some(canonical_email),
+                        email: Some(canonical_email.clone()),
                         name: None,
                         email_verified: true,
                         image: None,
@@ -15046,6 +14967,7 @@ pub mod magic_link {
                     .await?
             };
             self.storage.delete_verification(verification.id).await?;
+            let way = WayUsed::Address(canonical_email);
             let user = match self.holder(user.clone()).await? {
                 Holder::Known(user) => user,
                 Holder::Asked(ticket) => {
@@ -15058,21 +14980,8 @@ pub mod magic_link {
                     });
                 }
             };
-            let second_factor_pending = user.two_factor_enabled;
             let bundle = self
-                .issue_login(
-                    user,
-                    input.ip_address,
-                    input.user_agent,
-                    // r[impl auth.twofactor.signin-required]
-                    // Inactive when a second factor is owed, exactly as
-                    // the password path does. Every one of these routes
-                    // used to issue an ACTIVE session, so enabling
-                    // two-factor protected the password form and
-                    // nothing else — a code, a link, a passkey or a
-                    // social button all walked straight past it.
-                    !second_factor_pending,
-                )
+                .issue_login(user, way, input.ip_address, input.user_agent)
                 .await?;
             let bundle = record_last_login_method(self, bundle, "magic-link").await?;
             Ok(MagicLinkVerification {
@@ -15341,6 +15250,7 @@ pub mod oidc_provider {
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
+    use crate::storage::Because;
     use crate::{
         ArchitectAuth, AuthStorage, CurrentSession, VerifyJwt,
         commands::{
@@ -15721,15 +15631,15 @@ pub mod oidc_provider {
                 .sid
                 .parse()
                 .map_err(|_| AuthFlowError::InvalidCredentials)?;
-            let grant = grant.to_owned();
-            let bundle = self
-                .issue_session(user, None, input.user_agent, None, None)
-                .await?;
-            let carried = self.storage.carry_login(from, bundle.session.id, &grant);
-            if !carried.await? {
-                return Err(AuthFlowError::InvalidCredentials);
-            }
-            Ok(bundle)
+            let because = Because::SignedIn {
+                session: from,
+                sign_in: grant.to_owned(),
+            };
+            let traded = self.issue_session(user, because, None, input.user_agent);
+            traded.await.map_err(|error| match error {
+                AuthFlowError::SessionExpired => AuthFlowError::InvalidCredentials,
+                error => error,
+            })
         }
 
         fn oidc_client(&self, client_id: &str) -> Result<&OidcClientConfig, AuthFlowError> {
@@ -16367,15 +16277,12 @@ pub mod oidc_provider {
     }
 }
 pub mod anonymous {
-    use auth_proto::{
-        AuthAccountCreate, AuthFlowError, AuthSessionBundle, AuthUser, AuthUserCreate,
-    };
+    use auth_proto::{AuthFlowError, AuthSessionBundle, AuthUser, AuthUserCreate};
 
     use serde_json::{Value, json};
 
-    use super::email_password::{
-        PASSWORD_PROVIDER_ID, normalize_email, validate_metadata, validate_password_strength,
-    };
+    use super::email_password::{normalize_email, validate_metadata, validate_password_strength};
+    use crate::storage::{Because, By, NewPerson, SetUp, WayUsed};
     use crate::{
         ArchitectAuth, AuthStorage, CleanupAnonymousUsers, CleanupAnonymousUsersResult,
         LinkAnonymousEmailPassword, SignInAnonymous,
@@ -16417,7 +16324,7 @@ pub mod anonymous {
                 })
                 .await?;
             let bundle = self
-                .issue_session(user, input.ip_address, input.user_agent, None, None)
+                .issue_session(user, Because::Guest, input.ip_address, input.user_agent)
                 .await?;
             record_last_login_method(self, bundle, "anonymous").await
         }
@@ -16471,36 +16378,21 @@ pub mod anonymous {
 
             let password_hash = hash_password(&input.password)
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?;
+            let person = NewPerson {
+                email: canonical_email,
+                password_hash: password_hash.clone(),
+                name: input.name,
+                username,
+                display_username,
+                image: input.image,
+            };
             self.storage
-                .update_user_profile(
-                    bundle.user.id,
-                    input.name,
-                    username,
-                    display_username,
-                    input.image,
-                    Some(mark_permanent_metadata(&bundle.user.metadata_json)?),
-                )
+                .set_up(By::Session(bundle.session.id), SetUp::Person(person))
                 .await?;
-            let user = self
-                .move_address(&bundle.session, canonical_email.clone())
-                .await?;
-            let user = self.storage.update_user_role(user.id, None).await?;
-            self.storage
-                .create_account(AuthAccountCreate {
-                    account_id: canonical_email,
-                    provider_id: PASSWORD_PROVIDER_ID.into(),
-                    user_id: user.id,
-                    access_token_ciphertext: None,
-                    refresh_token_ciphertext: None,
-                    id_token_ciphertext: None,
-                    access_token_expires_at: None,
-                    refresh_token_expires_at: None,
-                    scope: None,
-                    password_hash: Some(password_hash),
-                })
-                .await?;
-            self.storage.deactivate_sessions_by_user_id(user.id).await?;
-            let bundle = self.issue_session(user, None, None, None, None).await?;
+            let user = self.storage.find_user_by_id(bundle.user.id).await?;
+            let user = user.ok_or(AuthFlowError::InvalidCredentials)?;
+            let because = Because::Way(WayUsed::Password(password_hash));
+            let bundle = self.issue_session(user, because, None, None).await?;
             record_last_login_method(self, bundle, "email").await
         }
 
@@ -16539,7 +16431,7 @@ pub mod anonymous {
         serde_json::to_string(&metadata).map_err(|err| AuthFlowError::Internal(err.to_string()))
     }
 
-    fn mark_permanent_metadata(metadata_json: &str) -> Result<String, AuthFlowError> {
+    pub(crate) fn mark_permanent_metadata(metadata_json: &str) -> Result<String, AuthFlowError> {
         let mut metadata = serde_json::from_str::<Value>(metadata_json)
             .map_err(|_| AuthFlowError::InvalidInput("metadata_json must be JSON".into()))?;
         let Value::Object(object) = &mut metadata else {
@@ -16576,7 +16468,7 @@ pub mod oauth {
     };
     use chrono::Utc;
 
-    use crate::storage::{SetUp, WayUsed};
+    use crate::storage::{By, SetUp, WayUsed};
     use crate::{
         ArchitectAuth, AuthStorage, BeginOAuthAuthorization, GetOAuthAccessToken, LinkOAuthAccount,
         OAuthAccessToken, OAuthProviderDescriptor, RefreshOAuthToken, SignInOAuthAccount,
@@ -16694,7 +16586,10 @@ pub mod oauth {
                 password_hash: None,
             };
             self.storage
-                .set_up(bundle.session.id, SetUp::LinkedAccount(account))
+                .set_up(
+                    By::Session(bundle.session.id),
+                    SetUp::LinkedAccount(account),
+                )
                 .await
         }
 
@@ -16746,6 +16641,10 @@ pub mod oauth {
             input: SignInOAuthAccount,
         ) -> Result<AuthSessionBundle, AuthFlowError> {
             let method = input.provider_id.clone();
+            let way = WayUsed::LinkedAccount {
+                provider_id: input.provider_id.clone(),
+                account_id: input.account_id.clone(),
+            };
             if let Some(account) = self
                 .storage
                 .find_account_by_provider_account(&input.provider_id, &input.account_id)
@@ -16756,27 +16655,9 @@ pub mod oauth {
                     .find_user_by_id(account.user_id)
                     .await?
                     .ok_or(AuthFlowError::InvalidCredentials)?;
-                let second_factor_pending = user.two_factor_enabled;
                 let bundle = self
-                    .issue_login(
-                        user,
-                        input.ip_address,
-                        input.user_agent,
-                        // r[impl auth.twofactor.signin-required]
-                        // Inactive when a second factor is owed, exactly as
-                        // the password path does. Every one of these routes
-                        // used to issue an ACTIVE session, so enabling
-                        // two-factor protected the password form and
-                        // nothing else — a code, a link, a passkey or a
-                        // social button all walked straight past it.
-                        !second_factor_pending,
-                    )
+                    .issue_login(user, way, input.ip_address, input.user_agent)
                     .await?;
-                let way = WayUsed::LinkedAccount {
-                    provider_id: input.provider_id,
-                    account_id: input.account_id,
-                };
-                let bundle = self.still_the_way(bundle, way).await?;
                 return record_last_login_method(self, bundle, method).await;
             }
             if !self.config.oauth_signup_enabled {
@@ -16791,52 +16672,35 @@ pub mod oauth {
             if self.storage.find_user_by_email(&email).await?.is_some() {
                 return Err(AuthFlowError::InvalidInput("email already exists".into()));
             }
-            let user = self
-                .storage
-                .create_user(AuthUserCreate {
-                    email: Some(email),
-                    name: input.name,
-                    email_verified: input.email_verified,
-                    image: input.image,
-                    username: None,
-                    display_username: None,
-                    two_factor_enabled: false,
-                    role: None,
-                    banned: false,
-                    ban_reason: None,
-                    ban_expires: None,
-                    metadata_json: "{}".into(),
-                })
-                .await?;
-            self.storage
-                .create_account(AuthAccountCreate {
-                    account_id: input.account_id,
-                    provider_id: input.provider_id,
-                    user_id: user.id,
-                    access_token_ciphertext: None,
-                    refresh_token_ciphertext: None,
-                    id_token_ciphertext: None,
-                    access_token_expires_at: None,
-                    refresh_token_expires_at: None,
-                    scope: None,
-                    password_hash: None,
-                })
-                .await?;
-            let second_factor_pending = user.two_factor_enabled;
+            let new = AuthUserCreate {
+                email: Some(email),
+                name: input.name,
+                email_verified: input.email_verified,
+                image: input.image,
+                username: None,
+                display_username: None,
+                two_factor_enabled: false,
+                role: None,
+                banned: false,
+                ban_reason: None,
+                ban_expires: None,
+                metadata_json: "{}".into(),
+            };
+            let account = AuthAccountCreate {
+                account_id: input.account_id,
+                provider_id: input.provider_id,
+                user_id: uuid::Uuid::nil(),
+                access_token_ciphertext: None,
+                refresh_token_ciphertext: None,
+                id_token_ciphertext: None,
+                access_token_expires_at: None,
+                refresh_token_expires_at: None,
+                scope: None,
+                password_hash: None,
+            };
+            let user = self.storage.create_user_with(new, account).await?;
             let bundle = self
-                .issue_login(
-                    user,
-                    input.ip_address,
-                    input.user_agent,
-                    // r[impl auth.twofactor.signin-required]
-                    // Inactive when a second factor is owed, exactly as
-                    // the password path does. Every one of these routes
-                    // used to issue an ACTIVE session, so enabling
-                    // two-factor protected the password form and
-                    // nothing else — a code, a link, a passkey or a
-                    // social button all walked straight past it.
-                    !second_factor_pending,
-                )
+                .issue_login(user, way, input.ip_address, input.user_agent)
                 .await?;
             record_last_login_method(self, bundle, method).await
         }
@@ -17195,7 +17059,7 @@ pub mod one_tap {
     use serde::{Deserialize, Serialize};
 
     use super::email_password::normalize_email;
-    use crate::storage::WayUsed;
+    use crate::storage::{By, SetUp, WayUsed};
     use crate::{
         ArchitectAuth, AuthStorage, OneTapCallback, OneTapVerification, crypto::encrypt_secret,
         flows::last_login_method::record_last_login_method,
@@ -17236,70 +17100,46 @@ pub mod one_tap {
             let email = normalize_email(raw_email)?;
             let provider_email_verified = claims.email_verified.unwrap_or(false);
 
-            if let Some(account) = self
+            let account = AuthAccountCreate {
+                account_id: claims.sub.clone(),
+                provider_id: GOOGLE_PROVIDER_ID.into(),
+                user_id: uuid::Uuid::nil(),
+                access_token_ciphertext: None,
+                refresh_token_ciphertext: None,
+                id_token_ciphertext: Some(
+                    encrypt_secret(&self.config.secret, &input.id_token)
+                        .map_err(|err| AuthFlowError::Internal(err.to_string()))?,
+                ),
+                access_token_expires_at: None,
+                refresh_token_expires_at: None,
+                scope: Some("openid profile email".into()),
+                password_hash: None,
+            };
+            let linked = self
                 .storage
-                .find_account_by_provider_account(GOOGLE_PROVIDER_ID, &claims.sub)
-                .await?
-            {
-                let user = self
-                    .storage
-                    .find_user_by_id(account.user_id)
+                .find_account_by_provider_account(GOOGLE_PROVIDER_ID, &claims.sub);
+            let user = if let Some(linked) = linked.await? {
+                self.storage
+                    .find_user_by_id(linked.user_id)
                     .await?
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
-                let bundle = self
-                    .issue_one_tap_session(user, input.ip_address, input.user_agent)
-                    .await?;
-                let way = WayUsed::LinkedAccount {
-                    provider_id: GOOGLE_PROVIDER_ID.into(),
-                    account_id: claims.sub,
-                };
-                let bundle = self.still_the_way(bundle, way).await?;
-                let bundle = record_last_login_method(self, bundle, GOOGLE_PROVIDER_ID).await?;
-                return Ok(OneTapVerification {
-                    user: bundle.user,
-                    session: bundle.session,
-                    token: bundle.token,
-                });
-            }
-
-            if let Some(user) = self.storage.find_user_by_email(&email).await? {
+                    .ok_or(AuthFlowError::InvalidCredentials)?
+            } else if let Some(user) = self.storage.find_user_by_email(&email).await? {
                 if !user.email_verified || !provider_email_verified {
                     return Err(AuthFlowError::PermissionDenied);
                 }
+                let holder = By::Address {
+                    user_id: user.id,
+                    email,
+                };
                 self.storage
-                    .create_account(AuthAccountCreate {
-                        account_id: claims.sub,
-                        provider_id: GOOGLE_PROVIDER_ID.into(),
-                        user_id: user.id,
-                        access_token_ciphertext: None,
-                        refresh_token_ciphertext: None,
-                        id_token_ciphertext: Some(
-                            encrypt_secret(&self.config.secret, &input.id_token)
-                                .map_err(|err| AuthFlowError::Internal(err.to_string()))?,
-                        ),
-                        access_token_expires_at: None,
-                        refresh_token_expires_at: None,
-                        scope: Some("openid profile email".into()),
-                        password_hash: None,
-                    })
+                    .set_up(holder, SetUp::LinkedAccount(account))
                     .await?;
-                let bundle = self
-                    .issue_one_tap_session(user, input.ip_address, input.user_agent)
-                    .await?;
-                let bundle = record_last_login_method(self, bundle, GOOGLE_PROVIDER_ID).await?;
-                return Ok(OneTapVerification {
-                    user: bundle.user,
-                    session: bundle.session,
-                    token: bundle.token,
-                });
-            }
-
-            if self.config.one_tap.disable_signup {
-                return Err(AuthFlowError::InvalidCredentials);
-            }
-            let user = self
-                .storage
-                .create_user(AuthUserCreate {
+                user
+            } else {
+                if self.config.one_tap.disable_signup {
+                    return Err(AuthFlowError::InvalidCredentials);
+                }
+                let new = AuthUserCreate {
                     email: Some(email),
                     name: claims.name,
                     email_verified: provider_email_verified,
@@ -17312,27 +17152,15 @@ pub mod one_tap {
                     ban_reason: None,
                     ban_expires: None,
                     metadata_json: "{}".into(),
-                })
-                .await?;
-            self.storage
-                .create_account(AuthAccountCreate {
-                    account_id: claims.sub,
-                    provider_id: GOOGLE_PROVIDER_ID.into(),
-                    user_id: user.id,
-                    access_token_ciphertext: None,
-                    refresh_token_ciphertext: None,
-                    id_token_ciphertext: Some(
-                        encrypt_secret(&self.config.secret, &input.id_token)
-                            .map_err(|err| AuthFlowError::Internal(err.to_string()))?,
-                    ),
-                    access_token_expires_at: None,
-                    refresh_token_expires_at: None,
-                    scope: Some("openid profile email".into()),
-                    password_hash: None,
-                })
-                .await?;
+                };
+                self.storage.create_user_with(new, account).await?
+            };
+            let way = WayUsed::LinkedAccount {
+                provider_id: GOOGLE_PROVIDER_ID.into(),
+                account_id: claims.sub,
+            };
             let bundle = self
-                .issue_one_tap_session(user, input.ip_address, input.user_agent)
+                .issue_one_tap_session(user, way, input.ip_address, input.user_agent)
                 .await?;
             let bundle = record_last_login_method(self, bundle, GOOGLE_PROVIDER_ID).await?;
             Ok(OneTapVerification {
@@ -17613,7 +17441,7 @@ pub mod multi_session {
 pub mod organizations {
     use chrono::Utc;
 
-    use crate::storage::SetUp;
+    use crate::storage::{By, SetUp};
     use crate::{
         AcceptInvitation, AddTeamMember, ArchitectAuth, AuthStorage, AuthorizeOrganizationAction,
         CancelInvitation, ClaimInvitation, CreateInvitation, CreateInviteLink, CreateOrganization,
@@ -18780,7 +18608,7 @@ pub mod organizations {
                 max_role,
             };
             self.storage
-                .set_up(session.session.id, SetUp::Agent(link))
+                .set_up(By::Session(session.session.id), SetUp::Agent(link))
                 .await?;
             let links = self.storage.list_agent_links_for_owner(session.user.id);
             let mut links = links.await?.into_iter();
@@ -19364,7 +19192,7 @@ pub mod passkeys {
         PublicKeyCredential, RegisterPublicKeyCredential, Url, Webauthn, WebauthnBuilder,
     };
 
-    use crate::storage::{SetUp, WayUsed};
+    use crate::storage::{By, SetUp, WayUsed};
     use crate::{
         ArchitectAuth, AuthSessionBundle, AuthStorage, BeginPasskeyAuthentication,
         BeginPasskeyRegistration, CompletePasskeyAuthentication, CompletePasskeyRegistration,
@@ -19531,7 +19359,7 @@ pub mod passkeys {
                     .and_then(|t| serde_json::to_string(t).ok()),
             };
             self.storage
-                .set_up(session.session.id, SetUp::Passkey(passkey))
+                .set_up(By::Session(session.session.id), SetUp::Passkey(passkey))
                 .await?;
             let passkey = self.storage.find_passkey_by_credential_id(&kept).await?;
             passkey.ok_or(AuthFlowError::SessionExpired)
@@ -19716,24 +19544,10 @@ pub mod passkeys {
                 .find_user_by_id(row.user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            let second_factor_pending = user.two_factor_enabled;
-            let bundle = self
-                .issue_login(
-                    user,
-                    input.ip_address,
-                    input.user_agent,
-                    // r[impl auth.twofactor.signin-required]
-                    // Inactive when a second factor is owed, exactly as
-                    // the password path does. Every one of these routes
-                    // used to issue an ACTIVE session, so enabling
-                    // two-factor protected the password form and
-                    // nothing else — a code, a link, a passkey or a
-                    // social button all walked straight past it.
-                    !second_factor_pending,
-                )
-                .await?;
             let way = WayUsed::Passkey(credential_id);
-            let bundle = self.still_the_way(bundle, way).await?;
+            let bundle = self
+                .issue_login(user, way, input.ip_address, input.user_agent)
+                .await?;
             record_last_login_method(self, bundle, "passkey").await
         }
 
@@ -19933,6 +19747,7 @@ pub mod device_authorization {
     use auth_proto::{AuthFlowError, AuthSessionBundle, AuthVerificationCreate};
     use chrono::Utc;
 
+    use crate::storage::{Because, By, SetUp};
     use crate::{
         ApproveDeviceCode, ArchitectAuth, AuthStorage, CreateDeviceAuthorization, DenyDeviceCode,
         DeviceAuthorization, DeviceCodeVerification, PollDeviceToken, VerifyDeviceCode,
@@ -20043,14 +19858,14 @@ pub mod device_authorization {
                 return Err(AuthFlowError::InvalidCredentials);
             }
             let state = decode_device_value(&verification.value_hash)?;
+            let yes = SetUp::DeviceCode(AuthVerificationCreate {
+                identifier: device_status_identifier(&state.device_hash),
+                value_hash: approved_by(session.user.id),
+                expires_at: verification.expires_at,
+            });
             self.storage
-                .create_verification(AuthVerificationCreate {
-                    identifier: device_status_identifier(&state.device_hash),
-                    value_hash: approved_by(session.user.id),
-                    expires_at: verification.expires_at,
-                })
+                .set_up(By::Session(session.session.id), yes)
                 .await
-                .map(|_| ())
         }
 
         // r[impl auth.device.approve-deny]
@@ -20105,7 +19920,7 @@ pub mod device_authorization {
             if status.value_hash == "denied" {
                 return Err(AuthFlowError::PermissionDenied);
             }
-            let Some(user_id) = status.value_hash.strip_prefix("approved:") else {
+            let Some(user_id) = status.value_hash.strip_prefix(APPROVED) else {
                 return Err(AuthFlowError::InvalidCredentials);
             };
             let user_id = user_id
@@ -20116,21 +19931,12 @@ pub mod device_authorization {
                 .find_user_by_id(user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
+            // The yes is used up, by this poll only. One that is gone was used
+            // by another, or withdrawn with its person's sessions.
+            let because = Because::DeviceCode(status.identifier);
             let bundle = self
-                .issue_session(user, input.ip_address, input.user_agent, None, None)
+                .issue_session(user, because, input.ip_address, input.user_agent)
                 .await?;
-            // The approval used up, by this poll only. One that is gone was
-            // used by another, or withdrawn with its person's sessions.
-            let ours = self
-                .storage
-                .swap_verification_value(status.id, &status.value_hash, "used");
-            if !ours.await? {
-                self.storage
-                    .deactivate_session_by_id(bundle.session.id)
-                    .await?;
-                return Err(AuthFlowError::InvalidCredentials);
-            }
-            self.storage.delete_verification(status.id).await?;
             self.storage.delete_verification(verification.id).await?;
             Ok(bundle)
         }
@@ -20234,9 +20040,12 @@ pub mod device_authorization {
     /// What the identifier of a device code's answer begins with.
     pub(crate) const STATUS_PREFIX: &str = "device-authorization-status:";
 
+    /// What a yes begins with. [`SetUp::DeviceCode`] alone writes one.
+    pub(crate) const APPROVED: &str = "approved:";
+
     /// The answer "yes" of the person `user_id`.
     pub(crate) fn approved_by(user_id: uuid::Uuid) -> String {
-        format!("approved:{user_id}")
+        format!("{APPROVED}{user_id}")
     }
 
     fn device_status_identifier(device_hash: &str) -> String {
@@ -20314,7 +20123,7 @@ pub mod two_factor {
     use auth_proto::{AuthFlowError, AuthTwoFactorCreate};
     use totp_rs::{Algorithm, Secret, TOTP};
 
-    use crate::storage::SetUp;
+    use crate::storage::{By, SetUp};
     use crate::{
         ArchitectAuth, AuthStorage, BeginTwoFactorEnrollment, ConfirmTwoFactor, DisableTwoFactor,
         StartTwoFactorSetup, TwoFactorEnrollment, VerifyTwoFactor,
@@ -20432,7 +20241,7 @@ pub mod two_factor {
                 attempt_count: 0,
             };
             self.storage
-                .set_up(session.session.id, SetUp::SecondFactor(factor))
+                .set_up(By::Session(session.session.id), SetUp::SecondFactor(factor))
                 .await
         }
 
@@ -20447,10 +20256,14 @@ pub mod two_factor {
                     token: input.session_token,
                 })
                 .await?;
-            self.verify_totp_for_user(session.user.id, &input.code)
+            let factor = self
+                .verify_totp_for_user(session.user.id, &input.code)
                 .await?;
             self.storage
-                .set_up(session.session.id, SetUp::SecondFactorOn)
+                .set_up(
+                    By::Session(session.session.id),
+                    SetUp::SecondFactorOn(factor),
+                )
                 .await
         }
 
@@ -20482,9 +20295,7 @@ pub mod two_factor {
             }
             self.verify_second_factor_for_user(session.user_id, &input.code)
                 .await?;
-            self.storage
-                .activate_session_by_token_hash(&token_hash)
-                .await
+            self.storage.finish_sign_in(&token_hash).await
         }
 
         // r[impl auth.twofactor.disable-requires-proof]
@@ -20501,17 +20312,17 @@ pub mod two_factor {
                 .await?;
             self.verify_second_factor_for_user(session.user.id, &input.code)
                 .await?;
-            self.storage.delete_two_factor(session.user.id).await?;
             self.storage
-                .set_user_two_factor_enabled(session.user.id, false)
+                .set_up(By::Session(session.session.id), SetUp::SecondFactorOff)
                 .await
         }
 
+        /// The second factor `code` is of.
         async fn verify_totp_for_user(
             &self,
             user_id: uuid::Uuid,
             code: &str,
-        ) -> Result<(), AuthFlowError> {
+        ) -> Result<uuid::Uuid, AuthFlowError> {
             let two_factor = self
                 .storage
                 .find_two_factor_by_user_id(user_id)
@@ -20524,7 +20335,7 @@ pub mod two_factor {
                 .check_current(code)
                 .map_err(|err| AuthFlowError::Internal(err.to_string()))?
             {
-                Ok(())
+                Ok(two_factor.id)
             } else {
                 Err(AuthFlowError::InvalidCredentials)
             }

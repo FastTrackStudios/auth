@@ -34,8 +34,9 @@ r[auth.password.reset-invalidates]
 A completed password reset MUST end every session of the account.
 
 r[auth.password.reset-leaves]
-API keys and linked agents go on working after a reset. The page that says
-the password was changed MUST say so when the account has any.
+Passkeys, linked accounts, API keys and linked agents go on working after a
+reset, unless they were removed with it. The page that says the password was
+changed MUST say so when the account has any.
 
 r[auth.password.reset-generic-response]
 Requesting a password reset for an unknown email MUST return the same

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::crypto::{hash_token, verify_password};
 use crate::guesses::{PASSWORDS, signs_in_as};
+use crate::storage::{By, SetUp};
 use crate::{ArchitectAuth, AuthStorage, CurrentSession, VerifyEmailOtp};
 
 /// How long a confirmation is good for.
@@ -77,7 +78,7 @@ where
     }
 
     /// Refuse an `answer` that isn't the password of `user`, and count it.
-    /// What is kept of the password, for [`Self::still_the_password`].
+    /// What is kept of the password, for [`WayUsed::Password`](crate::storage::WayUsed).
     pub(crate) async fn require_password(
         &self,
         user: &AuthUser,
@@ -111,7 +112,9 @@ where
         session_token: &str,
         code: &str,
     ) -> Result<(), AuthFlowError> {
-        let user = self.session_caller(session_token).await?;
+        let token = session_token.to_owned();
+        let signed_in = self.current_session(CurrentSession { token }).await?;
+        let (user, session) = (signed_in.user, signed_in.session.id);
         let email = user.email.ok_or(AuthFlowError::InvalidCredentials)?;
         let proven = self.verify_email_otp(VerifyEmailOtp {
             email: email.clone(),
@@ -123,7 +126,9 @@ where
         if proven.await?.user.id != user.id {
             return Err(AuthFlowError::InvalidCredentials);
         }
-        self.storage.mark_email_verified(user.id, &email).await
+        self.storage
+            .set_up(By::Session(session), SetUp::AddressProven(email))
+            .await
     }
 
     // r[impl auth.sessions.confirmed]

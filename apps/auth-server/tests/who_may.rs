@@ -22,12 +22,13 @@ use architect_auth::proto::service::{EmailHistoryRequest, MigrateUserEmailReques
 use architect_auth::proto::{AuthFlowError, AuthService};
 use architect_auth::transport::vox::AuthVoxService;
 use architect_auth::{
-    AuthStorage as _, AuthenticateApiKey, BeginTwoFactorEnrollment, ClaimInvitation,
-    CompletePasswordReset, CreateApiKey, CreateInvitation, CreateOrganization, CurrentSession,
-    DisableTwoFactor, LinkOAuthAccount, ListAccounts, ListAgents, ListApiKeys, ListMyInvitations,
-    ListOrganizations, NewApiKey, RefreshSession, RequestEmailVerification, RequestPasswordReset,
-    RevokeOtherSessions, SendMagicLink, SendPhoneNumberOtp, SignInOAuthAccount, SignOut,
-    UpdatePhoneNumber, VerifyPhoneNumberOtp,
+    AuthStorage as _, AuthenticateApiKey, BeginTwoFactorEnrollment, ChangePassword,
+    ClaimInvitation, CompletePasswordReset, CreateApiKey, CreateDeviceAuthorization,
+    CreateInvitation, CreateOrganization, CurrentSession, DisableTwoFactor, LinkOAuthAccount,
+    ListAccounts, ListAgents, ListApiKeys, ListMyInvitations, ListOrganizations, NewApiKey,
+    PollDeviceToken, RefreshSession, RequestEmailVerification, RequestPasswordReset,
+    RevokeOtherSessions, SendMagicLink, SendPhoneNumberOtp, SignInEmailPassword,
+    SignInOAuthAccount, SignOut, UpdatePhoneNumber, VerifyPhoneNumberOtp,
 };
 use auth_server::config::SocialProviderConfig;
 use auth_server::oauth::SocialState;
@@ -35,7 +36,7 @@ use auth_server::social::HttpProviderClient;
 use auth_server::{ServerConfig, server};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, TransactionTrait as _};
 use sea_orm_migration::MigratorTrait as _;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -532,10 +533,13 @@ async fn a_reset_leaves_api_keys_and_says_so_when_there_are_any() {
         let page = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
         let page = String::from_utf8(page.unwrap().to_vec()).unwrap();
         assert!(page.contains("Password changed"), "{page}");
-        page.contains("Your API keys still work.")
+        page
     };
     let (_, without) = server.sign_up("none@example.test").await;
-    assert!(!reset("none@example.test").await);
+    let page = reset("none@example.test").await;
+    for said in ["still work", "still sign", "is still on"] {
+        assert!(!page.contains(said), "{said}: {page}");
+    }
 
     // A program with the engine in it makes a key with no session; a person
     // needs one that is confirmed (`ALL_WAYS`).
@@ -545,7 +549,8 @@ async fn a_reset_leaves_api_keys_and_says_so_when_there_are_any() {
     };
     let made = server.auth.create_api_key_local_trusted(without, key);
     let made = made.await.unwrap();
-    assert!(reset("none@example.test").await);
+    let page = reset("none@example.test").await;
+    assert!(page.contains("Your API keys still work."), "{page}");
     let used = AuthenticateApiKey { key: made.key };
     let used = server.auth.authenticate_api_key(used).await.unwrap();
     assert_eq!(used.user.id, without);
@@ -855,7 +860,11 @@ async fn a_reset_says_first_what_else_it_removes_and_leaves_it_if_told_to() {
         assert_eq!(server.signs_in(PASSWORD).await, StatusCode::OK);
 
         let form = format!("{form}&before={answer}");
-        server.post("/reset-password", "", &form).await;
+        let done = server.post("/reset-password", "", &form).await.body;
+        // What still opens the account is named, and only that.
+        for said in ["Your linked accounts still", "Your linked agents still"] {
+            assert_eq!(done.contains(said), answer == "keep", "{said}: {done}");
+        }
         assert_eq!(server.signs_in(PASSWORD).await, StatusCode::UNAUTHORIZED);
         let input = json!({"input": {"email": "me@example.test",
             "password": NEW.replace('+', " ")}});
@@ -1615,10 +1624,13 @@ async fn a_question_is_answered_once_in_whichever_tab() {
 async fn a_second_factor_and_an_unproven_address_never_go_together() {
     let server = server().await;
     let me = "me@example.test";
-    let (session, _) = server.sign_up(me).await;
-    server
+    let (session, user_id) = server.sign_up(me).await;
+    let confirmed = server
         .confirm(&session, &format!("password={PASSWORD}"))
         .await;
+    // Not that the change can be made: the address may be missing yet.
+    let said = "ok=Password%20confirmed";
+    assert!(confirmed.location.contains(said), "{}", confirmed.location);
     let begin = async || {
         let begun = BeginTwoFactorEnrollment {
             session_token: session.clone(),
@@ -1632,6 +1644,11 @@ async fn a_second_factor_and_an_unproven_address_never_go_together() {
     let page = server.get("/account/two-factor", &session).await;
     assert!(page.body.contains("Confirm your address first"));
     assert!(!page.body.contains("/account/two-factor/enroll"));
+    // Somebody without any isn't sent to confirm one.
+    let guest = server.guest().await;
+    let page = server.get("/account/two-factor", &guest).await;
+    assert!(page.body.contains("this account has no address"));
+    assert!(!page.body.contains("Confirm your address first"));
 
     server.prove(&session, me).await;
     let page = server.get("/account/two-factor", &session).await;
@@ -1648,6 +1665,23 @@ async fn a_second_factor_and_an_unproven_address_never_go_together() {
     let input = json!({"input": {"session_token": session, "new_email": "next@example.test"}});
     let (status, _) = server.json("/auth/change-email", None, input.clone()).await;
     assert_ne!(status, StatusCode::OK);
+    // Nor does an admin move it.
+    let (admin, admin_id) = server.sign_up("admin@example.test").await;
+    let role = server
+        .auth
+        .set_user_role_local_trusted(admin_id, Some("admin".into()));
+    role.await.unwrap();
+    let moving = || MigrateUserEmailRequest {
+        session_token: admin.clone(),
+        user_id,
+        new_email: "moved@example.test".into(),
+        reason: None,
+    };
+    AuthService::migrate_user_email(&server.auth, moving())
+        .await
+        .unwrap_err();
+    assert_eq!(server.email_of(&session).await.as_deref(), Some(me));
+    assert!(server.proven(&session).await);
     let off = DisableTwoFactor {
         session_token: session.clone(),
         code: codes[1].clone(),
@@ -1745,6 +1779,268 @@ async fn nothing_slips_past_the_removal() {
         let keys = server.auth.list_api_keys(ListApiKeys { session_token });
         assert_eq!(keys.await.unwrap().len(), 0, "round {n}");
         server.sql("delete from auth_verifications").await;
+    }
+}
+
+const ANOTHER: &str = "another long battery staple 91";
+
+/// A person at a new device: its code, approved by `session` or not.
+struct Tv {
+    device_code: String,
+    user_code: String,
+}
+
+impl Server {
+    async fn tv(&self) -> Tv {
+        let asked = CreateDeviceAuthorization {
+            client_id: "tv".into(),
+            scope: None,
+            expires_in_seconds: None,
+            interval_seconds: None,
+        };
+        let code = self.auth.create_device_authorization(asked).await.unwrap();
+        Tv {
+            device_code: code.device_code,
+            user_code: code.user_code,
+        }
+    }
+
+    async fn approve(&self, session: &str, tv: &Tv) -> bool {
+        let code = format!("user_code={}", tv.user_code);
+        let page = self.post("/auth/device/approve", session, &code).await;
+        page.body.contains("Device connected")
+    }
+
+    /// The session the device gets, if it gets one.
+    async fn signs_in_on(&self, tv: Tv) -> Option<String> {
+        let ask = PollDeviceToken {
+            device_code: tv.device_code,
+            ip_address: None,
+            user_agent: None,
+        };
+        let bundle = self.auth.poll_device_token(ask).await;
+        bundle.ok().map(|bundle| bundle.token)
+    }
+
+    async fn reset(&self, token: String) -> Result<(), AuthFlowError> {
+        let reset = CompletePasswordReset {
+            email: "me@example.test".into(),
+            token,
+            new_password: ANOTHER.into(),
+        };
+        self.auth.complete_password_reset(reset).await
+    }
+
+    async fn reset_token(&self) -> String {
+        let link = self.reset_link("me@example.test").await;
+        link.split_once("&token=").unwrap().1.to_owned()
+    }
+
+    async fn change_password(&self, session: &str) -> Result<(), AuthFlowError> {
+        let change = ChangePassword {
+            session_token: session.to_owned(),
+            current_password: PASSWORD.into(),
+            new_password: "a third long battery staple 17".into(),
+        };
+        self.auth.change_password(change).await
+    }
+
+    /// Both at once on the account `user_id`: `one` is first to wait for it
+    /// and `other` next, so what each saw before is old by its turn. `None` on
+    /// `SQLite`, which does one thing at a time.
+    async fn at_once<A, B>(
+        &self,
+        user_id: uuid::Uuid,
+        one: impl Future<Output = A>,
+        other: impl Future<Output = B>,
+    ) -> Option<(A, B)> {
+        if self.db.get_database_backend() != sea_orm::DatabaseBackend::Postgres {
+            return None;
+        }
+        let holds = self.db.begin().await.unwrap();
+        let hold = format!("select id from auth_users where id = '{user_id}' for update");
+        holds.execute_unprepared(&hold).await.unwrap();
+        let release = async {
+            self.waiting(2).await;
+            holds.commit().await.unwrap();
+        };
+        let other = async {
+            self.waiting(1).await;
+            other.await
+        };
+        let (one, other, ()) = tokio::join!(one, other, release);
+        Some((one, other))
+    }
+
+    /// Once `count` transactions wait for another in this test's database.
+    async fn waiting(&self, count: usize) {
+        let sql = "select pid from pg_stat_activity \
+                   where wait_event_type = 'Lock' and datname = current_database()";
+        let look = async {
+            let all = || Statement::from_string(sea_orm::DatabaseBackend::Postgres, sql);
+            while self.db.query_all(all()).await.unwrap().len() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        let waits = tokio::time::timeout(limit, look).await;
+        waits.unwrap_or_else(|_| panic!("fewer than {count} wait for the account"));
+    }
+}
+
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn a_devices_code_is_worth_nothing_once_the_account_was_cleared() {
+    for how in ["nothing", "remove", "reset", "new password"] {
+        let server = server().await;
+        let (session, _) = server.sign_up("me@example.test").await;
+        let tv = server.tv().await;
+        assert!(server.approve(&session, &tv).await);
+        match how {
+            "remove" => {
+                // As `remove_what_is_there`, with the device's code left alone.
+                let send = SendMagicLink {
+                    email: "me@example.test".into(),
+                    callback_url: None,
+                };
+                let link = server.auth.send_magic_link(send).await.unwrap().token;
+                let link = format!("/login/magic?email=me@example.test&token={link}");
+                let answer = format!("ticket={}", ticket(&server.get(&link, "").await));
+                let mine = server.post("/login/remove", "", &answer).await.session;
+                assert!(server.stands(&mine).await);
+            }
+            "reset" => {
+                let token = server.reset_token().await;
+                server.reset(token).await.unwrap();
+            }
+            "new password" => server.change_password(&session).await.unwrap(),
+            _ => {}
+        }
+        let signed_in = server.signs_in_on(tv).await;
+        assert_eq!(signed_in.is_some(), how == "nothing", "{how}");
+        // Nor does what was ended approve another.
+        let late = server.tv().await;
+        assert_eq!(server.approve(&session, &late).await, how == "nothing");
+        assert_eq!(server.signs_in_on(late).await.is_some(), how == "nothing");
+    }
+}
+
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn a_device_approved_beside_a_reset_gets_nothing() {
+    for approve_first in [true, false] {
+        let server = server().await;
+        let (session, id) = server.sign_up("me@example.test").await;
+        let (tv, token) = (server.tv().await, server.reset_token().await);
+        let approve = server.approve(&session, &tv);
+        let reset = server.reset(token);
+        let done = if approve_first {
+            server.at_once(id, approve, reset).await
+        } else {
+            let done = server.at_once(id, reset, approve).await;
+            done.map(|(reset, approved)| (approved, reset))
+        };
+        let Some((approved, reset)) = done else {
+            return;
+        };
+        reset.unwrap();
+        assert_eq!(approved, approve_first);
+        assert_eq!(server.signs_in_on(tv).await, None);
+    }
+}
+
+/// The new password of a reset stands, whoever changes it at that moment.
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn a_password_changed_beside_a_reset_does_not_replace_the_new_one() {
+    for change_first in [true, false] {
+        let server = server().await;
+        let (session, id) = server.sign_up("me@example.test").await;
+        let token = server.reset_token().await;
+        let change = server.change_password(&session);
+        let reset = server.reset(token);
+        let done = if change_first {
+            server.at_once(id, change, reset).await
+        } else {
+            let done = server.at_once(id, reset, change).await;
+            done.map(|(reset, changed)| (changed, reset))
+        };
+        let Some((changed, reset)) = done else {
+            return;
+        };
+        reset.unwrap();
+        assert_eq!(changed.is_ok(), change_first);
+        assert_eq!(server.signs_in(ANOTHER).await, StatusCode::OK);
+        for old in [PASSWORD, "a third long battery staple 17"] {
+            assert_eq!(server.signs_in(old).await, StatusCode::UNAUTHORIZED);
+        }
+        assert!(!server.stands(&session).await);
+    }
+}
+
+/// A reset proves the address when nothing else is there, and says so of the
+/// account as it is then.
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn what_is_added_beside_a_reset_never_stays_on_a_proven_account() {
+    for link_first in [true, false] {
+        let server = server().await;
+        let (session, id) = server.sign_up("me@example.test").await;
+        let token = server.reset_token().await;
+        let add = link(&server.auth, &session, "github", "theirs".into());
+        let reset = server.reset(token);
+        let done = if link_first {
+            server.at_once(id, add, reset).await
+        } else {
+            let done = server.at_once(id, reset, add).await;
+            done.map(|(reset, added)| (added, reset))
+        };
+        let Some((added, reset)) = done else {
+            return;
+        };
+        reset.unwrap();
+        assert_eq!(added.is_ok(), link_first);
+        let mine = SignInEmailPassword {
+            email: "me@example.test".into(),
+            password: ANOTHER.into(),
+            ip_address: None,
+            user_agent: None,
+        };
+        let mine = server.auth.sign_in_email_password(mine).await.unwrap();
+        assert_eq!(server.proven(&mine.token).await, !link_first);
+        assert_eq!(
+            server.has(&mine.token).await[0],
+            1 + usize::from(link_first)
+        );
+    }
+}
+
+/// Signing in, and what is added, beside the account being deleted: neither
+/// waits for the other for good, and nothing is left.
+// r[verify auth.verify.ways-in-take-turns]
+#[tokio::test]
+async fn an_account_deleted_beside_what_is_added_leaves_nothing() {
+    for add_first in [true, false] {
+        let server = server().await;
+        let (session, id) = server.sign_up("me@example.test").await;
+        let storage = AuthSeaOrmStorage::new(server.db.clone());
+        let add = link(&server.auth, &session, "github", "mine".into());
+        let delete = storage.delete_user_by_id(id);
+        let done = if add_first {
+            server.at_once(id, add, delete).await
+        } else {
+            let done = server.at_once(id, delete, add).await;
+            done.map(|(deleted, added)| (added, deleted))
+        };
+        let Some((added, deleted)) = done else {
+            return;
+        };
+        deleted.unwrap();
+        assert_eq!(added.is_ok(), add_first, "{added:?}");
+        assert!(!matches!(added, Err(AuthFlowError::Internal(_))));
+        for table in ["auth_users", "auth_accounts", "auth_sessions"] {
+            assert_eq!(server.rows(table).await, 0, "{table}");
+        }
     }
 }
 

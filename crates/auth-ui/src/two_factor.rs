@@ -87,7 +87,11 @@ where
         rsx! {
             StatusView {
                 enabled: session.user.two_factor_enabled,
-                address_confirmed: session.user.email_verified,
+                address: match (&session.user.email, session.user.email_verified) {
+                    (None, _) => Address::None,
+                    (Some(_), false) => Address::Unconfirmed,
+                    (Some(_), true) => Address::Confirmed,
+                },
                 flash: Flash::from_query(q.ok.as_deref(), q.error.as_deref()),
             }
         },
@@ -279,8 +283,16 @@ where
 
 // ── Views ────────────────────────────────────────────────────────────
 
+/// Setting two-factor up needs an address that is confirmed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Address {
+    None,
+    Unconfirmed,
+    Confirmed,
+}
+
 #[component]
-fn StatusView(enabled: bool, address_confirmed: bool, flash: Option<Flash>) -> Element {
+fn StatusView(enabled: bool, address: Address, flash: Option<Flash>) -> Element {
     rsx! {
         FlashLine { flash }
 
@@ -309,7 +321,11 @@ fn StatusView(enabled: bool, address_confirmed: bool, flash: Option<Flash>) -> E
                 }
                 button { r#type: "submit", class: "danger", "Turn off two-factor" }
             }
-        } else if !address_confirmed {
+        } else if address == Address::None {
+            p { class: "hint",
+                "Two-factor needs a confirmed email address, and this account has no address."
+            }
+        } else if address == Address::Unconfirmed {
             p { class: "hint",
                 "Confirm your address first. Then you can set this up."
             }

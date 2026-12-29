@@ -527,6 +527,18 @@ fn still_work(left: &WaysIn) -> Vec<(&'static str, &'static str)> {
     if left.second_factor {
         lines.push(("Two-factor is still on.", "/account/two-factor"));
     }
+    if left.passkeys > 0 {
+        lines.push(("Your passkeys still sign you in.", "/account/passkeys"));
+    }
+    if !left.linked.is_empty() {
+        lines.push(("Your linked accounts still sign you in.", "/account"));
+    }
+    if left.phone {
+        lines.push((
+            "Your phone number is still on the account.",
+            "/account/phone",
+        ));
+    }
     if left.api_keys > 0 {
         lines.push(("Your API keys still work.", "/account/api-keys"));
     }

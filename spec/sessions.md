@@ -38,6 +38,11 @@ r[auth.sessions.signout-idempotence]
 `sign_out` for an unknown, expired, or already inactive token MUST NOT
 reveal token existence.
 
+r[auth.sessions.signout-renewed]
+`sign_out` with a token that was refreshed MUST also end the session that took
+its place, and what took the place of that one: whoever signs out may not have
+got the answer.
+
 r[auth.sessions.refresh]
 `refresh_session` with a valid, active, unexpired token MUST issue a
 fresh session for the same user with a new expiry, preserving the

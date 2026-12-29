@@ -15,6 +15,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
+use super::held::Held;
 use crate::backend_db::{
     AuthAppDeviceActiveModel, AuthAppDeviceColumn as Device, AuthAppDeviceEntity,
     AuthAppIntroductionActiveModel, AuthAppIntroductionColumn as Introduction,
@@ -61,16 +62,10 @@ pub(super) async fn end_sessions<C: ConnectionTrait>(
     end(db, devices).await.map(|_| ())
 }
 
-/// Every session of the account `user_id` but `except`, with its devices,
-/// and the device codes it approved that nobody has used yet.
-pub(super) async fn end_sessions_of<C: ConnectionTrait>(
-    db: &C,
-    user_id: Uuid,
-    except: Option<Uuid>,
-) -> Result<(), DbErr> {
-    hold_user(db, user_id).await?;
-    // Before the sessions: a code's session is there before its approval is
-    // used up (`poll_device_token`), so one or the other is found.
+/// Every session of the account but `except`, with its devices, and the
+/// device codes it approved that nobody has used yet.
+pub(super) async fn end_sessions_of(held: &Held<'_>, except: Option<Uuid>) -> Result<(), DbErr> {
+    let (db, user_id) = (held.txn(), held.id());
     AuthVerificationEntity::delete_many()
         .filter(Verification::Identifier.starts_with(STATUS_PREFIX))
         .filter(Verification::ValueHash.eq(approved_by(user_id)))
@@ -85,52 +80,28 @@ pub(super) async fn end_sessions_of<C: ConnectionTrait>(
     end_sessions(db, sessions, devices).await
 }
 
-/// See [`crate::AuthStorage::renew_session`].
+/// `new` takes the place of `old`: with its login and its devices.
 pub(super) async fn renew_session<C: ConnectionTrait>(
     db: &C,
-    from: Uuid,
-    to: Uuid,
-) -> Result<bool, DbErr> {
-    let Some((old, new)) = successor(db, from, to).await? else {
-        return Ok(false);
-    };
-    take_login(db, from, to, None).await?;
+    old: AuthSessionModel,
+    new: &AuthSessionModel,
+) -> Result<(), DbErr> {
+    take_login(db, old.id, new.id, None).await?;
     AuthAppDeviceEntity::update_many()
-        .col_expr(Device::SessionId, Expr::value(to))
+        .col_expr(Device::SessionId, Expr::value(new.id))
         .col_expr(Device::LoginEndsAt, Expr::value(new.expires_at))
-        .filter(Device::SessionId.eq(from))
+        .filter(Device::SessionId.eq(old.id))
         .filter(Device::EndedAt.is_null())
         .exec(db)
         .await?;
     let mut old: AuthSessionActiveModel = old.into();
     old.active = Set(false);
     old.updated_at = Set(Utc::now());
-    old.update(db).await.map(|_| true)
+    old.update(db).await.map(|_| ())
 }
 
-/// The sessions `from` and `to`, which was made from it, both held. `None`:
-/// `from` is over, and `to` is ended with it.
-async fn successor<C: ConnectionTrait>(
-    db: &C,
-    from: Uuid,
-    to: Uuid,
-) -> Result<Option<(AuthSessionModel, AuthSessionModel)>, DbErr> {
-    let Some(new) = AuthSessionEntity::find_by_id(to).one(db).await? else {
-        return Ok(None);
-    };
-    hold_user(db, new.user_id).await?;
-    let old = held_session(db, from).await?.filter(|old| old.active);
-    let new = held_session(db, to).await?.filter(|new| new.active);
-    if let (Some(old), Some(new)) = (old, new) {
-        return Ok(Some((old, new)));
-    }
-    end_sessions(db, Session::Id.eq(to), Device::SessionId.eq(to)).await?;
-    Ok(None)
-}
-
-/// The account's row, held until the transaction is over: what ends all its
-/// sessions and what makes one from another take turns. New rows that name
-/// the account don't wait.
+/// The account's row, held until the transaction is over (for [`Held`]). New
+/// rows that name the account don't wait.
 pub(super) async fn hold_user<C: ConnectionTrait>(
     db: &C,
     user_id: Uuid,
@@ -185,22 +156,9 @@ pub(super) async fn put_login<C: ConnectionTrait>(db: &C, login: AuthLogin) -> R
         .map(|_| ())
 }
 
-/// See [`crate::AuthStorage::carry_login`].
-pub(super) async fn carry_login<C: ConnectionTrait>(
-    db: &C,
-    from: Uuid,
-    to: Uuid,
-    sign_in: String,
-) -> Result<bool, DbErr> {
-    if successor(db, from, to).await?.is_none() {
-        return Ok(false);
-    }
-    take_login(db, from, to, Some(sign_in)).await.map(|()| true)
-}
-
 /// The login of session `from` is `to`'s as well, made when it was. `from`
 /// without one leaves `to` without one.
-async fn take_login<C: ConnectionTrait>(
+pub(super) async fn take_login<C: ConnectionTrait>(
     db: &C,
     from: Uuid,
     to: Uuid,

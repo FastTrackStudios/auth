@@ -1,11 +1,14 @@
+use std::future::Future;
+use std::pin::Pin;
+
 use async_trait::async_trait;
 use auth_proto::{
-    AuthAccount, AuthAccountCreate, AuthAgentLink, AuthApiKey, AuthApiKeyCreate, AuthFlowError,
-    AuthInvitation, AuthInvitationCreate, AuthInviteLink, AuthInviteLinkCreate, AuthMember,
-    AuthMemberCreate, AuthOrganization, AuthOrganizationCreate, AuthOrganizationRole,
-    AuthOrganizationRoleCreate, AuthPasskey, AuthPasskeyCeremony, AuthPasskeyCeremonyCreate,
-    AuthSession, AuthSessionCreate, AuthTeam, AuthTeamCreate, AuthTeamMember, AuthTeamMemberCreate,
-    AuthTwoFactor, AuthUser, AuthUserCreate, AuthVerification, AuthVerificationCreate,
+    AuthAccount, AuthAccountCreate, AuthAgentLink, AuthApiKey, AuthFlowError, AuthInvitation,
+    AuthInvitationCreate, AuthInviteLink, AuthInviteLinkCreate, AuthMember, AuthMemberCreate,
+    AuthOrganization, AuthOrganizationCreate, AuthOrganizationRole, AuthOrganizationRoleCreate,
+    AuthPasskey, AuthPasskeyCeremony, AuthPasskeyCeremonyCreate, AuthSession, AuthSessionCreate,
+    AuthTeam, AuthTeamCreate, AuthTeamMember, AuthTeamMemberCreate, AuthTwoFactor, AuthUser,
+    AuthUserCreate, AuthVerification, AuthVerificationCreate,
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -16,12 +19,11 @@ use sea_orm::{
 use uuid::Uuid;
 
 use super::app_devices;
+use super::held::Held;
 use super::set_up::{self, NotSetUp};
-use crate::flows::{
-    email_password::PASSWORD_PROVIDER_ID, last_login_method::with_metadata,
-    phone_number::without_phone,
-};
-use crate::storage::{SetUp, WayUsed};
+use crate::first_proof::WaysIn;
+use crate::flows::{device_authorization::APPROVED, last_login_method::with_metadata};
+use crate::storage::{Because, By, Earlier, PasswordReset, SetUp};
 use crate::{
     AuthAuditEvent, AuthStorage, AuthStorageCapabilities, AuthStorageClock,
     backend_db::{
@@ -60,21 +62,35 @@ impl AuthSeaOrmStorage {
         &self.db
     }
 
+    /// `work`, in one transaction: all of it or nothing.
+    async fn at_once<T, F>(&self, work: F) -> Result<T, AuthFlowError>
+    where
+        T: Send,
+        F: for<'t> FnOnce(&'t DatabaseTransaction) -> Work<'t, T> + Send,
+    {
+        self.db.transaction(work).await.map_err(map_not_set_up)
+    }
+
     async fn end_sessions_of(
         &self,
         user_id: Uuid,
         except: Option<Uuid>,
     ) -> Result<(), AuthFlowError> {
-        self.db
-            .transaction::<_, (), sea_orm::DbErr>(|txn| {
-                Box::pin(async move { app_devices::end_sessions_of(txn, user_id, except).await })
+        self.at_once(move |txn| {
+            Box::pin(async move {
+                if let Some(held) = Held::of(txn, user_id).await? {
+                    app_devices::end_sessions_of(&held, except).await?;
+                }
+                Ok(())
             })
-            .await
-            .map_err(map_txn_err)
+        })
+        .await
     }
 }
 
-fn verification(input: AuthVerificationCreate) -> AuthVerificationActiveModel {
+type Work<'t, T> = Pin<Box<dyn Future<Output = Result<T, NotSetUp>> + Send + 't>>;
+
+pub(super) fn verification(input: AuthVerificationCreate) -> AuthVerificationActiveModel {
     let now = Utc::now();
     AuthVerificationActiveModel {
         id: Set(Uuid::new_v4()),
@@ -124,97 +140,41 @@ impl AuthStorage for AuthSeaOrmStorage {
         AuthStorageCapabilities::transactional("sea-orm", AuthStorageClock::BackendGeneratedUtc)
     }
 
+    async fn create_user(&self, input: AuthUserCreate) -> Result<AuthUser, AuthFlowError> {
+        self.at_once(|txn| Box::pin(async move { Ok(Held::new(txn, input).await?.user()) }))
+            .await
+    }
+
+    async fn create_user_with(
+        &self,
+        user: AuthUserCreate,
+        way: AuthAccountCreate,
+    ) -> Result<AuthUser, AuthFlowError> {
+        self.at_once(|txn| {
+            Box::pin(async move {
+                let held = Held::new(txn, user).await?;
+                held.add_account(way).await?;
+                Ok(held.user())
+            })
+        })
+        .await
+    }
+
     async fn create_user_account_session(
         &self,
         user_input: AuthUserCreate,
         account_input: AuthAccountCreate,
         session_input: AuthSessionCreate,
     ) -> Result<(AuthUser, AuthSession), AuthFlowError> {
-        self.db
-            .transaction::<_, (AuthUser, AuthSession), sea_orm::DbErr>(|txn| {
-                Box::pin(async move {
-                    let now = Utc::now();
-                    let user = AuthUserActiveModel {
-                        id: Set(Uuid::new_v4()),
-                        email: Set(user_input.email),
-                        name: Set(user_input.name),
-                        email_verified: Set(user_input.email_verified),
-                        image: Set(user_input.image),
-                        username: Set(user_input.username),
-                        display_username: Set(user_input.display_username),
-                        two_factor_enabled: Set(user_input.two_factor_enabled),
-                        role: Set(user_input.role),
-                        banned: Set(user_input.banned),
-                        ban_reason: Set(user_input.ban_reason),
-                        ban_expires: Set(user_input.ban_expires),
-                        metadata_json: Set(user_input.metadata_json),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                    }
-                    .insert(txn)
-                    .await?;
-                    AuthAccountActiveModel {
-                        id: Set(Uuid::new_v4()),
-                        account_id: Set(account_input.account_id),
-                        provider_id: Set(account_input.provider_id),
-                        user_id: Set(user.id),
-                        access_token_ciphertext: Set(account_input.access_token_ciphertext),
-                        refresh_token_ciphertext: Set(account_input.refresh_token_ciphertext),
-                        id_token_ciphertext: Set(account_input.id_token_ciphertext),
-                        access_token_expires_at: Set(account_input.access_token_expires_at),
-                        refresh_token_expires_at: Set(account_input.refresh_token_expires_at),
-                        scope: Set(account_input.scope),
-                        password_hash: Set(account_input.password_hash),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                    }
-                    .insert(txn)
-                    .await?;
-                    let session = AuthSessionActiveModel {
-                        id: Set(Uuid::new_v4()),
-                        user_id: Set(user.id),
-                        token_hash: Set(session_input.token_hash),
-                        expires_at: Set(session_input.expires_at),
-                        ip_address: Set(session_input.ip_address),
-                        user_agent: Set(session_input.user_agent),
-                        active_organization_id: Set(session_input.active_organization_id),
-                        impersonated_by: Set(session_input.impersonated_by),
-                        active: Set(session_input.active),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                    }
-                    .insert(txn)
-                    .await?;
-                    Ok((AuthUser::from(user), AuthSession::from(session)))
-                })
+        self.at_once(|txn| {
+            Box::pin(async move {
+                let held = Held::new(txn, user_input).await?;
+                held.add_account(account_input).await?;
+                let session = held.add_session(session_input).await?;
+                Ok((held.user(), AuthSession::from(session)))
             })
-            .await
-            .map_err(map_txn_err)
-    }
-
-    async fn create_user(&self, input: AuthUserCreate) -> Result<AuthUser, AuthFlowError> {
-        let now = Utc::now();
-        AuthUserActiveModel {
-            id: Set(Uuid::new_v4()),
-            email: Set(input.email),
-            name: Set(input.name),
-            email_verified: Set(input.email_verified),
-            image: Set(input.image),
-            username: Set(input.username),
-            display_username: Set(input.display_username),
-            two_factor_enabled: Set(input.two_factor_enabled),
-            role: Set(input.role),
-            banned: Set(input.banned),
-            ban_reason: Set(input.ban_reason),
-            ban_expires: Set(input.ban_expires),
-            metadata_json: Set(input.metadata_json),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&self.db)
+        })
         .await
-        .map(AuthUser::from)
-        .map_err(map_db_err)
     }
 
     async fn record_audit_event(&self, event: AuthAuditEvent) -> Result<(), AuthFlowError> {
@@ -332,28 +292,6 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn update_user_email(
-        &self,
-        user_id: Uuid,
-        email: String,
-        email_verified: bool,
-    ) -> Result<AuthUser, AuthFlowError> {
-        let user = AuthUserEntity::find_by_id(user_id)
-            .one(&self.db)
-            .await
-            .map_err(map_db_err)?
-            .ok_or(AuthFlowError::InvalidCredentials)?;
-        let mut active: AuthUserActiveModel = user.into();
-        active.email = Set(Some(email));
-        active.email_verified = Set(email_verified);
-        active.updated_at = Set(Utc::now());
-        active
-            .update(&self.db)
-            .await
-            .map(AuthUser::from)
-            .map_err(map_db_err)
-    }
-
     async fn record_email_change(
         &self,
         user_id: Uuid,
@@ -414,7 +352,6 @@ impl AuthStorage for AuthSeaOrmStorage {
         username: Option<String>,
         display_username: Option<String>,
         image: Option<String>,
-        metadata_json: Option<String>,
     ) -> Result<AuthUser, AuthFlowError> {
         let user = AuthUserEntity::find_by_id(user_id)
             .one(&self.db)
@@ -426,9 +363,6 @@ impl AuthStorage for AuthSeaOrmStorage {
         active.username = Set(username);
         active.display_username = Set(display_username);
         active.image = Set(image);
-        if let Some(metadata_json) = metadata_json {
-            active.metadata_json = Set(metadata_json);
-        }
         active.updated_at = Set(Utc::now());
         active
             .update(&self.db)
@@ -444,46 +378,29 @@ impl AuthStorage for AuthSeaOrmStorage {
         value: Option<serde_json::Value>,
     ) -> Result<AuthUser, AuthFlowError> {
         let key = key.to_owned();
-        self.db
-            .transaction::<_, AuthUser, NotSetUp>(|txn| {
-                Box::pin(async move {
-                    let user = app_devices::hold_user(txn, user_id).await?;
-                    let user = user.ok_or(AuthFlowError::InvalidCredentials)?;
-                    let metadata = with_metadata(&user.metadata_json, &key, value)?;
-                    let mut user: AuthUserActiveModel = user.into();
-                    user.metadata_json = Set(metadata);
-                    user.updated_at = Set(Utc::now());
-                    Ok(AuthUser::from(user.update(txn).await?))
-                })
+        self.at_once(move |txn| {
+            Box::pin(async move {
+                let user = app_devices::hold_user(txn, user_id).await?;
+                let user = user.ok_or(AuthFlowError::InvalidCredentials)?;
+                let metadata = with_metadata(&user.metadata_json, &key, value)?;
+                let mut user: AuthUserActiveModel = user.into();
+                user.metadata_json = Set(metadata);
+                user.updated_at = Set(Utc::now());
+                Ok(AuthUser::from(user.update(txn).await?))
             })
-            .await
-            .map_err(map_not_set_up)
+        })
+        .await
     }
 
-    async fn set_up(&self, session: Uuid, what: SetUp) -> Result<(), AuthFlowError> {
-        self.db
-            .transaction::<_, (), NotSetUp>(|txn| {
-                Box::pin(async move { set_up::set_up(txn, session, what).await })
-            })
+    async fn set_up(&self, by: By, what: SetUp) -> Result<(), AuthFlowError> {
+        self.at_once(|txn| Box::pin(set_up::set_up(txn, by, what)))
             .await
-            .map_err(map_not_set_up)
     }
 
-    async fn still_lets_in(&self, session: Uuid, way: &WayUsed) -> Result<bool, AuthFlowError> {
-        let way = way.clone();
-        self.db
-            .transaction::<_, bool, sea_orm::DbErr>(|txn| {
-                Box::pin(async move { set_up::still_lets_in(txn, session, &way).await })
-            })
+    async fn ways_in(&self, user_id: Uuid) -> Result<WaysIn, AuthFlowError> {
+        set_up::ways_into(&self.db, user_id)
             .await
-            .map_err(map_txn_err)
-    }
-
-    async fn create_account(&self, input: AuthAccountCreate) -> Result<AuthAccount, AuthFlowError> {
-        set_up::insert_account(&self.db, input)
-            .await
-            .map(AuthAccount::from)
-            .map_err(map_db_err)
+            .map_err(|err| map_not_set_up(TransactionError::Transaction(err)))
     }
 
     async fn find_account_by_provider_account(
@@ -529,6 +446,8 @@ impl AuthStorage for AuthSeaOrmStorage {
         self.db
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
                 Box::pin(async move {
+                    // First, as everything that changes the account does.
+                    app_devices::hold_user(txn, user_id).await?;
                     AuthSessionEntity::delete_many()
                         .filter(AuthSessionColumn::UserId.eq(user_id))
                         .exec(txn)
@@ -625,49 +544,14 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn update_password_hash(
+    async fn create_session(
         &self,
-        user_id: Uuid,
-        password_hash: String,
-    ) -> Result<(), AuthFlowError> {
-        if let Some(account) = self.find_password_account_by_user_id(user_id).await? {
-            let model = AuthAccountEntity::find_by_id(account.id)
-                .one(&self.db)
-                .await
-                .map_err(map_db_err)?
-                .ok_or(AuthFlowError::InvalidCredentials)?;
-            let mut active: AuthAccountActiveModel = model.into();
-            active.password_hash = Set(Some(password_hash));
-            active.updated_at = Set(Utc::now());
-            active
-                .update(&self.db)
-                .await
-                .map(|_| ())
-                .map_err(map_db_err)
-        } else {
-            Err(AuthFlowError::InvalidCredentials)
-        }
-    }
-
-    async fn create_session(&self, input: AuthSessionCreate) -> Result<AuthSession, AuthFlowError> {
-        let now = Utc::now();
-        AuthSessionActiveModel {
-            id: Set(Uuid::new_v4()),
-            user_id: Set(input.user_id),
-            token_hash: Set(input.token_hash),
-            expires_at: Set(input.expires_at),
-            ip_address: Set(input.ip_address),
-            user_agent: Set(input.user_agent),
-            impersonated_by: Set(input.impersonated_by),
-            active_organization_id: Set(input.active_organization_id),
-            active: Set(input.active),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&self.db)
-        .await
-        .map(AuthSession::from)
-        .map_err(map_db_err)
+        input: AuthSessionCreate,
+        why: Because,
+    ) -> Result<AuthSession, AuthFlowError> {
+        self.at_once(|txn| Box::pin(set_up::sign_in(txn, input, why)))
+            .await
+            .map(AuthSession::from)
     }
 
     async fn find_session_by_token_hash(
@@ -726,21 +610,12 @@ impl AuthStorage for AuthSeaOrmStorage {
     async fn renew_session(
         &self,
         from: Uuid,
-        to: Uuid,
+        new: AuthSessionCreate,
         again: AuthVerificationCreate,
-    ) -> Result<bool, AuthFlowError> {
-        self.db
-            .transaction::<_, bool, sea_orm::DbErr>(|txn| {
-                Box::pin(async move {
-                    let renewed = app_devices::renew_session(txn, from, to).await?;
-                    if renewed {
-                        verification(again).insert(txn).await?;
-                    }
-                    Ok(renewed)
-                })
-            })
+    ) -> Result<Option<AuthSession>, AuthFlowError> {
+        self.at_once(move |txn| Box::pin(set_up::renew_session(txn, from, new, again)))
             .await
-            .map_err(map_txn_err)
+            .map(|renewed| renewed.map(AuthSession::from))
     }
 
     async fn record_login(&self, login: auth_proto::AuthLogin) -> Result<(), AuthFlowError> {
@@ -750,21 +625,6 @@ impl AuthStorage for AuthSeaOrmStorage {
         app_devices::put_login(&self.db, login)
             .await
             .map_err(map_db_err)
-    }
-
-    async fn carry_login(
-        &self,
-        from: Uuid,
-        to: Uuid,
-        sign_in: &str,
-    ) -> Result<bool, AuthFlowError> {
-        let sign_in = sign_in.to_owned();
-        self.db
-            .transaction::<_, bool, sea_orm::DbErr>(|txn| {
-                Box::pin(async move { app_devices::carry_login(txn, from, to, sign_in).await })
-            })
-            .await
-            .map_err(map_txn_err)
     }
 
     async fn find_login(
@@ -778,24 +638,10 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn activate_session_by_token_hash(&self, token_hash: &str) -> Result<(), AuthFlowError> {
-        // In the statement itself, so that one ended meanwhile stays ended.
-        let now = Utc::now();
-        AuthSessionEntity::update_many()
-            .col_expr(AuthSessionColumn::Active, Expr::value(true))
-            .col_expr(AuthSessionColumn::UpdatedAt, Expr::value(now))
-            .filter(AuthSessionColumn::TokenHash.eq(token_hash))
-            .filter(AuthSessionColumn::Active.eq(false))
-            .filter(Expr::col(AuthSessionColumn::UpdatedAt).equals(AuthSessionColumn::CreatedAt))
-            .filter(AuthSessionColumn::ExpiresAt.gt(now))
-            .exec(&self.db)
+    async fn finish_sign_in(&self, token_hash: &str) -> Result<(), AuthFlowError> {
+        let token_hash = token_hash.to_owned();
+        self.at_once(|txn| Box::pin(async move { set_up::finish_sign_in(txn, &token_hash).await }))
             .await
-            .map_err(map_db_err)?;
-        // Asked twice at once, the second finds it on.
-        match self.find_session_by_token_hash(token_hash).await? {
-            Some(session) if session.active => Ok(()),
-            _ => Err(AuthFlowError::SessionExpired),
-        }
     }
 
     async fn deactivate_sessions_by_user_id(&self, user_id: Uuid) -> Result<(), AuthFlowError> {
@@ -814,6 +660,10 @@ impl AuthStorage for AuthSeaOrmStorage {
         &self,
         input: AuthVerificationCreate,
     ) -> Result<AuthVerification, AuthFlowError> {
+        if input.value_hash.starts_with(APPROVED) {
+            let why = "only `set_up` approves a device code";
+            return Err(AuthFlowError::Internal(why.into()));
+        }
         verification(input)
             .insert(&self.db)
             .await
@@ -935,41 +785,20 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn mark_email_verified(&self, user_id: Uuid, email: &str) -> Result<(), AuthFlowError> {
-        let marked = AuthUserEntity::update_many()
-            .col_expr(AuthUserColumn::EmailVerified, Expr::value(true))
-            .col_expr(AuthUserColumn::UpdatedAt, Expr::value(Utc::now()))
-            .filter(AuthUserColumn::Id.eq(user_id))
-            .filter(AuthUserColumn::Email.eq(email))
-            .exec(&self.db)
-            .await
-            .map_err(map_db_err)?;
-        if marked.rows_affected == 0 {
-            return Err(AuthFlowError::InvalidCredentials);
-        }
-        Ok(())
-    }
-
     async fn prove_address(
         &self,
         user_id: Uuid,
         email: &str,
-        keep_password: bool,
+        earlier: Earlier,
     ) -> Result<bool, AuthFlowError> {
         let email = email.to_owned();
-        self.db
-            .transaction::<_, bool, sea_orm::DbErr>(|txn| {
-                Box::pin(async move { prove_address(txn, user_id, &email, keep_password).await })
-            })
+        self.at_once(move |txn| Box::pin(set_up::prove_address(txn, user_id, email, earlier)))
             .await
-            .map_err(map_txn_err)
     }
 
-    async fn create_api_key(&self, input: AuthApiKeyCreate) -> Result<AuthApiKey, AuthFlowError> {
-        set_up::insert_api_key(&self.db, input)
+    async fn reset_password(&self, reset: PasswordReset) -> Result<(), AuthFlowError> {
+        self.at_once(|txn| Box::pin(set_up::reset_password(txn, reset)))
             .await
-            .map(AuthApiKey::from)
-            .map_err(map_db_err)
     }
 
     async fn find_api_key_by_hash(
@@ -1004,55 +833,6 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn update_api_key(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        enabled: Option<bool>,
-        expires_at: Option<DateTime<Utc>>,
-        permissions_json: Option<String>,
-        rate_limit_time_window: Option<i64>,
-        rate_limit_max: Option<i64>,
-        metadata_json: Option<String>,
-    ) -> Result<AuthApiKey, AuthFlowError> {
-        let key = AuthApiKeyEntity::find_by_id(id)
-            .one(&self.db)
-            .await
-            .map_err(map_db_err)?
-            .ok_or(AuthFlowError::InvalidCredentials)?;
-        let mut active: AuthApiKeyActiveModel = key.into();
-        if name.is_some() {
-            active.name = Set(name);
-        }
-        if let Some(enabled) = enabled {
-            active.enabled = Set(enabled);
-        }
-        if expires_at.is_some() {
-            active.expires_at = Set(expires_at);
-        }
-        if permissions_json.is_some() {
-            active.permissions_json = Set(permissions_json);
-        }
-        if rate_limit_time_window.is_some() {
-            active.rate_limit_time_window = Set(rate_limit_time_window);
-        }
-        if rate_limit_max.is_some() {
-            active.rate_limit_enabled = Set(true);
-            active.rate_limit_max = Set(rate_limit_max);
-            active.remaining = Set(rate_limit_max);
-            active.request_count = Set(Some(0));
-        }
-        if metadata_json.is_some() {
-            active.metadata_json = Set(metadata_json);
-        }
-        active.updated_at = Set(Utc::now());
-        active
-            .update(&self.db)
-            .await
-            .map(AuthApiKey::from)
-            .map_err(map_db_err)
-    }
-
     async fn delete_api_key(&self, id: Uuid) -> Result<(), AuthFlowError> {
         AuthApiKeyEntity::delete_by_id(id)
             .exec(&self.db)
@@ -1083,14 +863,14 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn set_api_key_enabled(&self, id: Uuid, enabled: bool) -> Result<(), AuthFlowError> {
+    async fn disable_api_key(&self, id: Uuid) -> Result<(), AuthFlowError> {
         let key = AuthApiKeyEntity::find_by_id(id)
             .one(&self.db)
             .await
             .map_err(map_db_err)?
             .ok_or(AuthFlowError::InvalidCredentials)?;
         let mut active: AuthApiKeyActiveModel = key.into();
-        active.enabled = Set(enabled);
+        active.enabled = Set(false);
         active.updated_at = Set(Utc::now());
         active
             .update(&self.db)
@@ -2186,15 +1966,6 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn delete_two_factor(&self, user_id: Uuid) -> Result<(), AuthFlowError> {
-        AuthTwoFactorEntity::delete_many()
-            .filter(AuthTwoFactorColumn::UserId.eq(user_id))
-            .exec(&self.db)
-            .await
-            .map(|_| ())
-            .map_err(map_db_err)
-    }
-
     async fn update_two_factor_backup_codes(
         &self,
         user_id: Uuid,
@@ -2259,81 +2030,6 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map(|_| ())
             .map_err(map_db_err)
     }
-
-    async fn set_user_two_factor_enabled(
-        &self,
-        user_id: Uuid,
-        enabled: bool,
-    ) -> Result<(), AuthFlowError> {
-        let user = AuthUserEntity::find_by_id(user_id)
-            .one(&self.db)
-            .await
-            .map_err(map_db_err)?
-            .ok_or(AuthFlowError::InvalidCredentials)?;
-        let mut active: AuthUserActiveModel = user.into();
-        active.two_factor_enabled = Set(enabled);
-        active.updated_at = Set(Utc::now());
-        active
-            .update(&self.db)
-            .await
-            .map(|_| ())
-            .map_err(map_db_err)
-    }
-}
-
-/// See [`AuthStorage::prove_address`]. A second factor is the account's too,
-/// and whoever holds only its address hasn't shown that: nothing changes.
-async fn prove_address(
-    txn: &DatabaseTransaction,
-    user_id: Uuid,
-    email: &str,
-    keep_password: bool,
-) -> Result<bool, sea_orm::DbErr> {
-    let user = app_devices::hold_user(txn, user_id).await?;
-    let Some(user) = user.filter(|user| {
-        let unproven = !user.email_verified && user.email.as_deref() == Some(email);
-        unproven && !user.two_factor_enabled
-    }) else {
-        return Ok(false);
-    };
-    let mut accounts =
-        AuthAccountEntity::delete_many().filter(AuthAccountColumn::UserId.eq(user_id));
-    if keep_password {
-        accounts = accounts.filter(AuthAccountColumn::ProviderId.ne(PASSWORD_PROVIDER_ID));
-    }
-    accounts.exec(txn).await?;
-    AuthPasskeyEntity::delete_many()
-        .filter(AuthPasskeyColumn::UserId.eq(user_id))
-        .exec(txn)
-        .await?;
-    AuthApiKeyEntity::delete_many()
-        .filter(AuthApiKeyColumn::UserId.eq(user_id))
-        .exec(txn)
-        .await?;
-    AuthAgentLinkEntity::delete_many()
-        .filter(AuthAgentLinkColumn::OwnerUserId.eq(user_id))
-        .exec(txn)
-        .await?;
-    AuthTwoFactorEntity::delete_many()
-        .filter(AuthTwoFactorColumn::UserId.eq(user_id))
-        .exec(txn)
-        .await?;
-    AuthDeviceEntity::delete_many()
-        .filter(AuthDeviceColumn::UserId.eq(user_id))
-        .exec(txn)
-        .await?;
-    // Which one the computers share, not the organization.
-    AuthAccountOrgEntity::delete_many()
-        .filter(AuthAccountOrgColumn::UserId.eq(user_id))
-        .exec(txn)
-        .await?;
-    app_devices::end_sessions_of(txn, user_id, None).await?;
-    let metadata = without_phone(&user.metadata_json);
-    let mut user: AuthUserActiveModel = user.into();
-    user.email_verified = Set(true);
-    user.metadata_json = Set(metadata);
-    user.updated_at = Set(Utc::now());
-    user.update(txn).await.map(|_| true)
 }
 
 #[cfg(test)]

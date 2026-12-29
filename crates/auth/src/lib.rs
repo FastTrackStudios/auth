@@ -9,6 +9,7 @@ pub mod backend_db {
     pub use auth_db::*;
 
     mod app_devices;
+    mod held;
     mod set_up;
     mod storage;
 

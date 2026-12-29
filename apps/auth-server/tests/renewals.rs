@@ -213,6 +213,7 @@ async fn a_renewal_asked_for_again_too_late_is_refused() {
 }
 
 // r[verify auth.sessions.refresh-repeat]
+// r[verify auth.sessions.signout-renewed]
 #[tokio::test]
 async fn a_session_that_was_ended_doesnt_come_back() {
     let server = server().await;
@@ -227,6 +228,18 @@ async fn a_session_that_was_ended_doesnt_come_back() {
     let new = token(&server.renew(&kept).await.1);
     sign_out(new).await;
     server.is_over(&kept).await;
+
+    // Renewed twice, the answers lost, and signed out with the one it kept.
+    let kept = server.login(false).await;
+    let new = token(&server.renew(&kept).await.1);
+    let newer = token(&server.renew(&new).await.1);
+    let elsewhere = server.login(false).await;
+    sign_out(kept.clone()).await;
+    for over in [&kept, &new, &newer] {
+        assert!(!server.holds(over).await);
+        server.is_over(over).await;
+    }
+    assert!(server.holds(&elsewhere).await, "another sign-in stays");
 
     // Renewed, and every session ended by a new password.
     let kept = server.login(false).await;
