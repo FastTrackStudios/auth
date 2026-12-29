@@ -516,9 +516,23 @@ fn cors_layer(config: &ServerConfig) -> CorsLayer {
 /// Bind and serve until the process dies: `/vox`, the HTTP face, every
 /// plugin.
 pub async fn serve(server: AuthServer) -> eyre::Result<()> {
-    server
-        .host
-        .serve()
-        .await
-        .map_err(|error| eyre::eyre!("serve: {error}"))
+    tokio::select! {
+        ended = server.host.serve() => {
+            ended.map_err(|error| eyre::eyre!("serve: {error}"))
+        }
+        () = clean_up(server.auth) => Ok(()),
+    }
+}
+
+/// Delete what has expired (codes, links, tokens, counted tries) as the
+/// server starts and every hour after. Doesn't end.
+async fn clean_up<S: AuthStorage>(auth: ArchitectAuth<S>) {
+    let mut hourly = tokio::time::interval(std::time::Duration::from_hours(1));
+    loop {
+        hourly.tick().await;
+        match auth.delete_expired().await {
+            Ok(rows) => tracing::info!(rows, "deleted expired verifications"),
+            Err(error) => tracing::warn!(%error, "could not delete expired verifications"),
+        }
+    }
 }

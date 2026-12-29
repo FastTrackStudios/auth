@@ -3,9 +3,12 @@
 //! handed to it ([`Host::plugin`]); and what the binary does first
 //! ([`boot`]).
 
+use architect_auth::guesses::{address_of, called_from};
 use architect_auth::vox_host::{VoxRouter, axum_ws};
 use axum::Router;
-use axum::extract::WebSocketUpgrade;
+use axum::extract::{Request, WebSocketUpgrade};
+use axum::http::HeaderMap;
+use axum::middleware::{self, Next};
 use axum::routing::get;
 
 pub use architect_auth::vox_host::VOX_SUBPROTOCOL;
@@ -54,11 +57,16 @@ impl Host {
             .route("/health", get(|| async { "ok" }))
             .route(
                 "/vox",
-                get(move |ws: WebSocketUpgrade| {
-                    std::future::ready(axum_ws::upgrade(ws, vox.clone()))
+                get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                    let vox = vox.clone().for_caller(address_of(&headers));
+                    std::future::ready(axum_ws::upgrade(ws, vox))
                 }),
             )
-            .merge(self.routes);
+            .merge(self.routes)
+            // Tries at a password are counted by where they come from.
+            .layer(middleware::from_fn(|request: Request, next: Next| {
+                called_from(address_of(request.headers()), next.run(request))
+            }));
         for wrap in self.wraps {
             app = wrap(app);
         }

@@ -580,7 +580,7 @@ where
         .sign_in_email_password(auth_proto::SignInEmailPassword {
             email: email.to_owned(),
             password: crate::dev::DEV_PASSWORD.to_owned(),
-            ip_address: client_ip(headers),
+            ip_address: auth_ui::client_ip(headers),
             user_agent: user_agent(headers),
         })
         .await;
@@ -831,9 +831,6 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// The originating address, trusting `x-forwarded-for` because this
-/// server always sits behind the cluster ingress. It is recorded on
-/// sessions for the audit trail, never used for authorization.
 /// Where to send a browser that reached `/oauth2/authorize` with no
 /// session: the sign-in page, carrying this whole request as the place
 /// to come back to.
@@ -854,16 +851,6 @@ fn sign_in_url(uri: &Uri) -> String {
 /// `&` `=` `?` `/` `#` included, is escaped.
 fn percent_encode_query(raw: &str) -> String {
     architect_auth::percent::encode_component(raw)
-}
-
-pub(crate) fn client_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 pub(crate) fn user_agent(headers: &HeaderMap) -> Option<String> {
@@ -1111,7 +1098,7 @@ where
                     email_verified: profile.email_verified,
                     name: profile.name,
                     image: profile.image,
-                    ip_address: client_ip(&headers),
+                    ip_address: auth_ui::client_ip(&headers),
                     user_agent: user_agent(&headers),
                 })
                 .await;

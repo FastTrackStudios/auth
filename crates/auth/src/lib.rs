@@ -20,6 +20,7 @@ pub mod crypto;
 pub mod devices;
 pub mod expiry;
 pub mod flows;
+pub mod guesses;
 pub mod percent;
 pub mod plugins;
 pub mod signing_keys;

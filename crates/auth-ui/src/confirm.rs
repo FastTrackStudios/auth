@@ -146,6 +146,10 @@ where
             &back,
             &Flash::Error("That isn't right, or the code has expired.".into()),
         ),
+        Err(AuthFlowError::PermissionDenied) => flash_to(
+            &back,
+            &Flash::Error("Too many wrong tries. Wait a few minutes and try again.".into()),
+        ),
         Err(AuthFlowError::SessionExpired) => sign_in_first(&back),
         Err(error) => flash_to(&back, &Flash::Error(message(&error))),
     }

@@ -68,6 +68,12 @@ use architect_auth::{ArchitectAuth, AuthStorage};
 use axum::Router;
 use axum::routing::{get, post};
 
+/// Where a request came from, for a session's record.
+#[must_use]
+pub fn client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
+    architect_auth::guesses::address_of(headers).map(|address| address.to_string())
+}
+
 /// What the pages need from the host application.
 ///
 /// Deliberately small: the engine and the cookie policy, and nothing

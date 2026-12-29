@@ -68,7 +68,7 @@ where
         .auth
         .sign_in_anonymous(SignInAnonymous {
             metadata_json: None,
-            ip_address: client_ip(&headers),
+            ip_address: crate::client_ip(&headers),
             user_agent: user_agent(&headers),
         })
         .await
@@ -135,15 +135,6 @@ where
         }
         Err(error) => flash_to("/account/profile", &Flash::Error(message(&error))),
     }
-}
-
-fn client_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 fn user_agent(headers: &HeaderMap) -> Option<String> {

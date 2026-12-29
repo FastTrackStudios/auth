@@ -763,16 +763,62 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
+    async fn list_verification_values(
+        &self,
+        identifier: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Vec<String>, AuthFlowError> {
+        AuthVerificationEntity::find()
+            .filter(AuthVerificationColumn::Identifier.eq(identifier))
+            .filter(AuthVerificationColumn::ExpiresAt.gt(now))
+            .all(&self.db)
+            .await
+            .map(|all| all.into_iter().map(|one| one.value_hash).collect())
+            .map_err(map_db_err)
+    }
+
+    async fn delete_verifications(
+        &self,
+        identifier: &str,
+        value_hash: &str,
+    ) -> Result<(), AuthFlowError> {
+        AuthVerificationEntity::delete_many()
+            .filter(AuthVerificationColumn::Identifier.eq(identifier))
+            .filter(AuthVerificationColumn::ValueHash.eq(value_hash))
+            .exec(&self.db)
+            .await
+            .map(|_| ())
+            .map_err(map_db_err)
+    }
+
     async fn delete_expired_verifications(
         &self,
         now: chrono::DateTime<Utc>,
     ) -> Result<u64, AuthFlowError> {
-        AuthVerificationEntity::delete_many()
-            .filter(AuthVerificationColumn::ExpiresAt.lte(now))
-            .exec(&self.db)
-            .await
-            .map(|result| result.rows_affected)
-            .map_err(map_db_err)
+        // A few at a time, each in a statement of its own, so that a first
+        // run over many holds no lock for long.
+        const AT_ONCE: u64 = 200;
+        let mut deleted = 0_u64;
+        loop {
+            let ids: Vec<Uuid> = AuthVerificationEntity::find()
+                .select_only()
+                .column(AuthVerificationColumn::Id)
+                .filter(AuthVerificationColumn::ExpiresAt.lte(now))
+                .limit(AT_ONCE)
+                .into_tuple()
+                .all(&self.db)
+                .await
+                .map_err(map_db_err)?;
+            if ids.is_empty() {
+                return Ok(deleted);
+            }
+            let gone = AuthVerificationEntity::delete_many()
+                .filter(AuthVerificationColumn::Id.is_in(ids))
+                .exec(&self.db)
+                .await
+                .map_err(map_db_err)?;
+            deleted = deleted.saturating_add(gone.rows_affected);
+        }
     }
 
     async fn swap_verification_value(

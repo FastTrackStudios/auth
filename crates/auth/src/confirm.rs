@@ -12,6 +12,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::crypto::{hash_token, verify_password};
+use crate::guesses::{PASSWORDS, signs_in_as};
 use crate::{ArchitectAuth, AuthStorage, CurrentSession, VerifyEmailOtp};
 
 /// How long a confirmation is good for.
@@ -67,9 +68,13 @@ where
                 let hash = account
                     .and_then(|account| account.password_hash)
                     .ok_or(AuthFlowError::InvalidCredentials)?;
+                let guess = self
+                    .count_try(&PASSWORDS, &signs_in_as(&bundle.user))
+                    .await?;
                 if !verify_password(answer, &hash).map_err(|_| AuthFlowError::InvalidCredentials)? {
                     return Err(AuthFlowError::InvalidCredentials);
                 }
+                self.forgive(guess).await?;
             }
             ConfirmWith::CodeTo(email) => {
                 self.verify_email_otp(VerifyEmailOtp {
