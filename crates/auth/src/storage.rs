@@ -281,7 +281,13 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         new_value_hash: &str,
     ) -> Result<bool, AuthFlowError>;
 
-    async fn mark_email_verified(&self, user_id: uuid::Uuid) -> Result<(), AuthFlowError>;
+    /// `email`, the account's address, is proven. An account that has
+    /// another by now is refused with `InvalidCredentials`.
+    async fn mark_email_verified(
+        &self,
+        user_id: uuid::Uuid,
+        email: &str,
+    ) -> Result<(), AuthFlowError>;
 
     async fn create_api_key(&self, input: AuthApiKeyCreate) -> Result<AuthApiKey, AuthFlowError>;
 

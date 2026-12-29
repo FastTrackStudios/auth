@@ -106,20 +106,38 @@ where
         Ok(_) => return Redirect::to(&back).into_response(),
         Err(_) => return sign_in_first(&back),
     };
+    flash_to(&back, &mail_code(&state, email).await)
+}
+
+/// Mail a code to `email`, and what to say about it.
+pub(crate) async fn mail_code<S>(state: &UiState<S>, email: String) -> Flash
+where
+    S: AuthStorage,
+{
     let sent = SendEmailOtp {
         email: email.clone(),
     };
     match state.auth.send_email_otp(sent).await {
         Ok(code) => {
             state.mailer.send_login_code(&email, &code.token).await;
-            flash_to(&back, &Flash::Ok("A code is on its way.".into()))
+            Flash::Ok("A code is on its way.".into())
         }
-        Err(AuthFlowError::PermissionDenied) => flash_to(
-            &back,
-            &Flash::Error("A code was sent a moment ago. Check your inbox.".into()),
-        ),
-        Err(error) => flash_to(&back, &Flash::Error(message(&error))),
+        Err(AuthFlowError::PermissionDenied) => {
+            Flash::Error("A code was sent a moment ago. Check your inbox.".into())
+        }
+        Err(error) => Flash::Error(message(&error)),
     }
+}
+
+/// What to say of a refused password or code.
+pub(crate) fn not_right(error: &AuthFlowError) -> Flash {
+    Flash::Error(match error {
+        AuthFlowError::InvalidCredentials => "That isn't right, or the code has expired.".into(),
+        AuthFlowError::PermissionDenied => {
+            "Too many wrong tries. Wait a few minutes and try again.".into()
+        }
+        error => message(error),
+    })
 }
 
 /// `POST /account/confirm`
@@ -142,16 +160,8 @@ where
             &return_to,
             &Flash::Ok("Confirmed. You can make the change now.".into()),
         ),
-        Err(AuthFlowError::InvalidCredentials) => flash_to(
-            &back,
-            &Flash::Error("That isn't right, or the code has expired.".into()),
-        ),
-        Err(AuthFlowError::PermissionDenied) => flash_to(
-            &back,
-            &Flash::Error("Too many wrong tries. Wait a few minutes and try again.".into()),
-        ),
         Err(AuthFlowError::SessionExpired) => sign_in_first(&back),
-        Err(error) => flash_to(&back, &Flash::Error(message(&error))),
+        Err(error) => flash_to(&back, &not_right(&error)),
     }
 }
 

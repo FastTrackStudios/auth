@@ -218,6 +218,8 @@ where
         )
         .route("/account/confirm/send", post(confirm::send::<S>))
         .route("/account/email", post(profile::change_email::<S>))
+        .route("/account/email/code", post(profile::send_code::<S>))
+        .route("/account/email/confirm", post(profile::confirm_email::<S>))
         .route("/account/password", post(profile::change_password::<S>))
         .route("/account/two-factor", get(two_factor::page::<S>))
         .route("/account/two-factor/enroll", post(two_factor::enroll::<S>))

@@ -30,7 +30,7 @@ test.describe("profile", () => {
     await signIn(page, email);
   });
 
-  test("changing an address says to check the mail, not that it is done", async ({ page }) => {
+  test("changing an address says that it is to be confirmed", async ({ page }) => {
     // Its own account. With verification off this change applies
     // immediately, so doing it to a shared account renames somebody
     // every other test signs in as — which is exactly how this suite
@@ -40,9 +40,7 @@ test.describe("profile", () => {
     await page.getByLabel("New address").fill(`moved-${email}`);
     await page.getByRole("button", { name: /change address/i }).click();
 
-    // Claiming it took effect while it waits on verification is how
-    // somebody locks themselves out of their own account.
-    await expect(page.getByRole("status")).toContainText(/check the new address/i);
+    await expect(page.getByRole("status")).toContainText(/confirm it below/i);
   });
 });
 

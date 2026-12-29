@@ -11,7 +11,7 @@ use auth_proto::{
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionError, TransactionTrait,
+    QueryOrder, QuerySelect, Set, TransactionError, TransactionTrait, sea_query::Expr,
 };
 use uuid::Uuid;
 
@@ -831,12 +831,9 @@ impl AuthStorage for AuthSeaOrmStorage {
         AuthVerificationEntity::update_many()
             .col_expr(
                 AuthVerificationColumn::ValueHash,
-                sea_orm::sea_query::Expr::value(new_value_hash),
+                Expr::value(new_value_hash),
             )
-            .col_expr(
-                AuthVerificationColumn::UpdatedAt,
-                sea_orm::sea_query::Expr::value(Utc::now()),
-            )
+            .col_expr(AuthVerificationColumn::UpdatedAt, Expr::value(Utc::now()))
             .filter(AuthVerificationColumn::Id.eq(id))
             .filter(AuthVerificationColumn::ValueHash.eq(expected_value_hash))
             .exec(&self.db)
@@ -845,20 +842,19 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn mark_email_verified(&self, user_id: Uuid) -> Result<(), AuthFlowError> {
-        let user = AuthUserEntity::find_by_id(user_id)
-            .one(&self.db)
+    async fn mark_email_verified(&self, user_id: Uuid, email: &str) -> Result<(), AuthFlowError> {
+        let marked = AuthUserEntity::update_many()
+            .col_expr(AuthUserColumn::EmailVerified, Expr::value(true))
+            .col_expr(AuthUserColumn::UpdatedAt, Expr::value(Utc::now()))
+            .filter(AuthUserColumn::Id.eq(user_id))
+            .filter(AuthUserColumn::Email.eq(email))
+            .exec(&self.db)
             .await
-            .map_err(map_db_err)?
-            .ok_or(AuthFlowError::InvalidCredentials)?;
-        let mut active: AuthUserActiveModel = user.into();
-        active.email_verified = Set(true);
-        active.updated_at = Set(Utc::now());
-        active
-            .update(&self.db)
-            .await
-            .map(|_| ())
-            .map_err(map_db_err)
+            .map_err(map_db_err)?;
+        if marked.rows_affected == 0 {
+            return Err(AuthFlowError::InvalidCredentials);
+        }
+        Ok(())
     }
 
     async fn create_api_key(&self, input: AuthApiKeyCreate) -> Result<AuthApiKey, AuthFlowError> {

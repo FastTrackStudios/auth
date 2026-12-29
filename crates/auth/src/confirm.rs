@@ -76,16 +76,7 @@ where
                 }
                 self.forgive(guess).await?;
             }
-            ConfirmWith::CodeTo(email) => {
-                self.verify_email_otp(VerifyEmailOtp {
-                    email,
-                    otp: answer.trim().to_uppercase(),
-                    create_session: false,
-                    ip_address: None,
-                    user_agent: None,
-                })
-                .await?;
-            }
+            ConfirmWith::CodeTo(_) => self.confirm_address(session_token, answer).await?,
             ConfirmWith::Nothing => return Err(AuthFlowError::InvalidCredentials),
         }
         self.storage
@@ -96,6 +87,35 @@ where
             })
             .await
             .map(|_| ())
+    }
+
+    // r[impl auth.verify.by-code]
+    /// Prove the account's address with a `code` sent to it. Whoever does is
+    /// signed in to the account and reads its mail, so nothing in it is
+    /// anybody else's: all of it stays.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidCredentials` when the code isn't right, or there is no
+    /// address.
+    pub async fn confirm_address(
+        &self,
+        session_token: &str,
+        code: &str,
+    ) -> Result<(), AuthFlowError> {
+        let user = self.session_caller(session_token).await?;
+        let email = user.email.ok_or(AuthFlowError::InvalidCredentials)?;
+        let proven = self.verify_email_otp(VerifyEmailOtp {
+            email: email.clone(),
+            otp: code.trim().to_uppercase(),
+            create_session: false,
+            ip_address: None,
+            user_agent: None,
+        });
+        if proven.await?.user.id != user.id {
+            return Err(AuthFlowError::InvalidCredentials);
+        }
+        self.storage.mark_email_verified(user.id, &email).await
     }
 
     // r[impl auth.sessions.confirmed]

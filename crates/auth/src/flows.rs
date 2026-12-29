@@ -1947,6 +1947,10 @@ pub mod email_password {
                 .find_user_by_id(input.user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
+            let email = user
+                .email
+                .as_deref()
+                .ok_or(AuthFlowError::InvalidCredentials)?;
             let identifier = email_verification_identifier(user.id);
             if let Some(existing) = self
                 .storage
@@ -1961,7 +1965,7 @@ pub mod email_password {
             self.storage
                 .create_verification(auth_proto::AuthVerificationCreate {
                     identifier: identifier.clone(),
-                    value_hash: hash_token(&self.config.secret, &token),
+                    value_hash: self.address_link_hash(&token, email),
                     expires_at: crate::expiry::expires_in(EMAIL_VERIFICATION_TTL_SECONDS),
                 })
                 .await?;
@@ -1972,9 +1976,16 @@ pub mod email_password {
         // r[impl auth.verify.expiry]
         // r[impl auth.verify.single-use]
         // r[impl auth.verify.success]
+        // r[impl auth.verify.address]
         pub async fn verify_email(&self, input: VerifyEmail) -> Result<(), AuthFlowError> {
+            let email = self
+                .storage
+                .find_user_by_id(input.user_id)
+                .await?
+                .and_then(|user| user.email)
+                .ok_or(AuthFlowError::InvalidCredentials)?;
             let identifier = email_verification_identifier(input.user_id);
-            let value_hash = hash_token(&self.config.secret, &input.token);
+            let value_hash = self.address_link_hash(&input.token, &email);
             let verification = self
                 .storage
                 .find_verification(&identifier, &value_hash)
@@ -1983,8 +1994,34 @@ pub mod email_password {
             if verification.expires_at <= Utc::now() {
                 return Err(AuthFlowError::InvalidCredentials);
             }
-            self.storage.mark_email_verified(input.user_id).await?;
+            self.storage
+                .mark_email_verified(input.user_id, &email)
+                .await?;
             self.storage.delete_verification(verification.id).await
+        }
+
+        /// What is kept of the `token` in a link mailed to `email`.
+        fn address_link_hash(&self, token: &str, email: &str) -> String {
+            hash_token(&self.config.secret, &format!("{token} {email}"))
+        }
+
+        /// The account's address is `email` from now on, not proven yet, and
+        /// the links mailed to the one before are void.
+        pub(crate) async fn move_address(
+            &self,
+            user_id: uuid::Uuid,
+            email: String,
+        ) -> Result<auth_proto::AuthUser, AuthFlowError> {
+            let user = self
+                .storage
+                .update_user_email(user_id, email, false)
+                .await?;
+            let links = email_verification_identifier(user_id);
+            let open = self.storage.list_verification_values(&links, Utc::now());
+            for link in open.await? {
+                self.storage.delete_verifications(&links, &link).await?;
+            }
+            Ok(user)
         }
 
         // r[impl auth.verify.change-email]
@@ -2009,8 +2046,7 @@ pub mod email_password {
             }
             let previous_email = bundle.user.email.clone();
             let user = self
-                .storage
-                .update_user_email(bundle.user.id, canonical_email.clone(), false)
+                .move_address(bundle.user.id, canonical_email.clone())
                 .await?;
             // Every path that changes an address appends to the trail, so
             // the history is complete rather than "whatever remembered to
@@ -2066,10 +2102,7 @@ pub mod email_password {
             // Verification resets: the new address has not been proven to
             // belong to anyone yet, and inheriting the old address's
             // verified flag would be a lie the rest of the system trusts.
-            let updated = self
-                .storage
-                .update_user_email(user.id, canonical_email.clone(), false)
-                .await?;
+            let updated = self.move_address(user.id, canonical_email.clone()).await?;
             self.storage
                 .record_email_change(
                     updated.id,
@@ -3263,11 +3296,16 @@ pub mod email_password {
                 }
             }
 
-            async fn mark_email_verified(&self, user_id: Uuid) -> Result<(), AuthFlowError> {
+            async fn mark_email_verified(
+                &self,
+                user_id: Uuid,
+                email: &str,
+            ) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
                 let user = inner
                     .users
                     .get_mut(&user_id)
+                    .filter(|user| user.email.as_deref() == Some(email))
                     .ok_or(AuthFlowError::InvalidCredentials)?;
                 user.email_verified = true;
                 user.updated_at = Utc::now();
@@ -6275,7 +6313,7 @@ pub mod email_password {
             ));
 
             auth.storage
-                .mark_email_verified(bundle.user.id)
+                .mark_email_verified(bundle.user.id, bundle.user.email.as_deref().unwrap())
                 .await
                 .expect("mark verified");
             auth.sign_in_email_password(SignInEmailPassword {
@@ -8904,7 +8942,10 @@ pub mod email_password {
                 .await
                 .expect("create local user");
             auth.storage
-                .mark_email_verified(verified_local.user.id)
+                .mark_email_verified(
+                    verified_local.user.id,
+                    verified_local.user.email.as_deref().unwrap(),
+                )
                 .await
                 .expect("mark local verified");
             let linked = auth
@@ -15665,8 +15706,7 @@ pub mod anonymous {
                 )
                 .await?;
             let user = self
-                .storage
-                .update_user_email(bundle.user.id, canonical_email.clone(), false)
+                .move_address(bundle.user.id, canonical_email.clone())
                 .await?;
             let user = self.storage.update_user_role(user.id, None).await?;
             self.storage

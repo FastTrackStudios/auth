@@ -28,6 +28,14 @@ r[auth.verify.success]
 Successful email verification MUST set `AuthUser.email_verified` to
 true for the intended user.
 
+r[auth.verify.address]
+A mailed link MUST prove only the address it was sent to. Changing the
+account's address MUST void the links sent before.
+
+r[auth.verify.by-code]
+Whoever is signed in to an account MUST be able to prove its address with a
+code sent to it. Nothing in the account changes by that.
+
 r[auth.verify.resend-throttle]
 Verification resend commands SHOULD be rate-limited by identifier to
 avoid email abuse.
