@@ -42,6 +42,7 @@ pub mod assets;
 pub mod chrome;
 mod cn;
 pub mod components;
+pub mod confirm;
 pub mod consent;
 pub mod device;
 pub mod guest;
@@ -205,6 +206,11 @@ where
             get(login::link_page::<S>).post(login::send_link::<S>),
         )
         .route("/login/magic", get(login::magic_callback::<S>))
+        .route(
+            "/account/confirm",
+            get(confirm::page::<S>).post(confirm::confirm::<S>),
+        )
+        .route("/account/confirm/send", post(confirm::send::<S>))
         .route("/account/email", post(profile::change_email::<S>))
         .route("/account/password", post(profile::change_password::<S>))
         .route("/account/two-factor", get(two_factor::page::<S>))

@@ -264,6 +264,8 @@ async fn a_number_is_only_saved_after_a_code_comes_back() {
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let session = json["token"].as_str().unwrap().to_owned();
 
+    let password = "password=correct+horse+battery+staple";
+    post(&app, "/account/confirm", Some(&session), password).await;
     let page = get(&app, "/account/phone", Some(&session)).await;
     assert!(
         page.body.contains("No phone number on this account"),

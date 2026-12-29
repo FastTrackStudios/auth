@@ -1,0 +1,120 @@
+//! "Is it still you?": a session confirmed within the last few minutes.
+//!
+//! Being signed in is enough to use an account. It is not enough to add or
+//! change a way to sign in to it, which outlives the session: that asks for
+//! the password again, or, from an account without one, for a code sent to
+//! its address. The calls that need it say so with
+//! [`AuthFlowError::VerificationRequired`].
+
+use auth_proto::{AuthFlowError, AuthVerificationCreate};
+use chrono::Utc;
+use uuid::Uuid;
+
+use crate::crypto::{hash_token, verify_password};
+use crate::{ArchitectAuth, AuthStorage, CurrentSession, VerifyEmailOtp};
+
+/// How long a confirmation is good for.
+const GOOD_FOR_SECONDS: i64 = 10 * 60;
+
+/// What an account confirms with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmWith {
+    Password,
+    /// A code sent to this address, the account's own.
+    CodeTo(String),
+    /// It has neither (a guest): it can't.
+    Nothing,
+}
+
+impl<S> ArchitectAuth<S>
+where
+    S: AuthStorage,
+{
+    /// What the person signed in with `session_token` confirms with.
+    pub async fn confirm_with(&self, session_token: &str) -> Result<ConfirmWith, AuthFlowError> {
+        let user = self.session_caller(session_token).await?;
+        let password = self.storage.find_password_account_by_user_id(user.id);
+        Ok(match (password.await?, user.email) {
+            (Some(_), _) => ConfirmWith::Password,
+            (None, Some(email)) => ConfirmWith::CodeTo(email),
+            (None, None) => ConfirmWith::Nothing,
+        })
+    }
+
+    /// Confirm this one session with `answer`: the password, or the code.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidCredentials` when it isn't right, or there is nothing to
+    /// confirm with.
+    pub async fn confirm_session(
+        &self,
+        session_token: &str,
+        answer: &str,
+    ) -> Result<(), AuthFlowError> {
+        let bundle = self
+            .current_session(CurrentSession {
+                token: session_token.to_owned(),
+            })
+            .await?;
+        match self.confirm_with(session_token).await? {
+            ConfirmWith::Password => {
+                let account = self
+                    .storage
+                    .find_password_account_by_user_id(bundle.user.id)
+                    .await?;
+                let hash = account
+                    .and_then(|account| account.password_hash)
+                    .ok_or(AuthFlowError::InvalidCredentials)?;
+                if !verify_password(answer, &hash).map_err(|_| AuthFlowError::InvalidCredentials)? {
+                    return Err(AuthFlowError::InvalidCredentials);
+                }
+            }
+            ConfirmWith::CodeTo(email) => {
+                self.verify_email_otp(VerifyEmailOtp {
+                    email,
+                    otp: answer.trim().to_uppercase(),
+                    create_session: false,
+                    ip_address: None,
+                    user_agent: None,
+                })
+                .await?;
+            }
+            ConfirmWith::Nothing => return Err(AuthFlowError::InvalidCredentials),
+        }
+        self.storage
+            .create_verification(AuthVerificationCreate {
+                identifier: confirmed_identifier(bundle.session.id),
+                value_hash: hash_token(&self.config.secret, session_token),
+                expires_at: crate::expiry::expires_in(GOOD_FOR_SECONDS),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Refuse a session that wasn't confirmed lately.
+    ///
+    /// # Errors
+    ///
+    /// `VerificationRequired` when it wasn't; the session's own refusal when
+    /// it isn't valid.
+    pub async fn require_confirmed(&self, session_token: &str) -> Result<(), AuthFlowError> {
+        let bundle = self
+            .current_session(CurrentSession {
+                token: session_token.to_owned(),
+            })
+            .await?;
+        let confirmed = self
+            .storage
+            .find_latest_verification_by_identifier(&confirmed_identifier(bundle.session.id))
+            .await?;
+        match confirmed {
+            Some(confirmed) if confirmed.expires_at > Utc::now() => Ok(()),
+            _ => Err(AuthFlowError::VerificationRequired),
+        }
+    }
+}
+
+fn confirmed_identifier(session_id: Uuid) -> String {
+    format!("session-confirmed:{session_id}")
+}

@@ -1,4 +1,4 @@
-import { PASSWORD, PEOPLE, expect, sheet, signIn, signUpFresh, test } from "./fixtures";
+import { confirmIn, PASSWORD, PEOPLE, expect, sheet, signIn, signUpFresh, test } from "./fixtures";
 
 test.describe("profile", () => {
   test("a saved name comes back on the page it was typed on", async ({ signedIn: page }) => {
@@ -36,7 +36,7 @@ test.describe("profile", () => {
     // every other test signs in as — which is exactly how this suite
     // first went red, in whichever test happened to run after it.
     const email = await signUpFresh(page);
-    await page.goto("/account/profile");
+    await confirmIn(page, "/account/profile");
     await page.getByLabel("New address").fill(`moved-${email}`);
     await page.getByRole("button", { name: /change address/i }).click();
 

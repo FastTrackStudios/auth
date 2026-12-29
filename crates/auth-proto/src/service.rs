@@ -162,9 +162,8 @@ pub trait AuthService {
     /// backed by that org's own auth store), and the target org is
     /// derived from the caller's session (`active_organization_id`).
     /// Each row carries `role` from the membership plus the user's
-    /// display `name` + `email`. If the org has no membership rows yet,
-    /// implementations fall back to enumerating the org store's users
-    /// with role `"member"` so the list is never spuriously empty.
+    /// display `name` + `email`. With no organization active the list is
+    /// empty; one the caller isn't in is `PermissionDenied`.
     async fn list_org_members(&self, token: String) -> Result<Vec<OrgMember>, AuthFlowError>;
 
     /// Move an account onto a different email, keeping its user id, and
@@ -172,9 +171,9 @@ pub trait AuthService {
     ///
     /// Takes the TARGET's `user_id` rather than deriving it from the
     /// session, because the common case is an operator migrating someone
-    /// who can no longer sign in with the old address. The session is the
-    /// AUTHORIZATION — the caller must hold a valid one for this org —
-    /// and is recorded as `changed_by`, so the trail says who did it.
+    /// who can no longer sign in with the old address. The session must be
+    /// an admin's, else `PermissionDenied`, and is recorded as `changed_by`,
+    /// so the trail says who did it.
     async fn migrate_user_email(
         &self,
         input: MigrateUserEmailRequest,
@@ -205,6 +204,10 @@ pub trait AuthService {
     /// names the account, so there is no target parameter and no way to
     /// move someone else's address. Appends to the same history trail,
     /// recorded with no `changed_by` because the owner did it.
+    ///
+    /// `VerificationRequired` unless the person confirmed lately, on the
+    /// account's own page, that it is still them: a session alone doesn't
+    /// change how its account is signed in to.
     ///
     /// The new address starts unverified — it has not been proven to
     /// belong to anyone yet.

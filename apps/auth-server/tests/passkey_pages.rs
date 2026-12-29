@@ -135,6 +135,11 @@ async fn register(
     token: &str,
     name: &str,
 ) -> (StatusCode, serde_json::Value) {
+    let confirm = Request::post("/account/confirm")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from("password=correct+horse+battery+staple"));
+    app.clone().oneshot(confirm.unwrap()).await.unwrap();
     let (status, start, _) = post_json(
         app,
         "/account/passkeys/begin",

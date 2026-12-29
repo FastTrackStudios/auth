@@ -67,6 +67,14 @@ export async function signUpFresh(page: Page): Promise<string> {
   return email;
 }
 
+/** Confirm it's you, as adding or changing a way to sign in asks. */
+export async function confirmIn(page: Page, then: string): Promise<void> {
+  await page.goto(`/account/confirm?return_to=${encodeURIComponent(then)}`);
+  await page.getByLabel("Your password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page).not.toHaveURL(/\/account\/confirm/);
+}
+
 /** A signed-out browser, for the invitation and join pages. */
 export const test = base.extend<{ signedIn: Page }>({
   signedIn: async ({ page }, use) => {

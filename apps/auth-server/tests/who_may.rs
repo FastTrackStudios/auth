@@ -1,0 +1,463 @@
+//! Which calls need more than being signed in: moving an account to another
+//! address takes an admin, a list of people is the caller's organization's,
+//! and a new way to sign in takes a confirmation that it is still the person.
+//!
+//! On in-memory `SQLite`, or with `AUTH_TEST_POSTGRES_URL` on Postgres.
+
+// An integration-test crate: an `unwrap()` here IS the assertion (see
+// `http_surface.rs`).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use architect_auth::CurrentSession;
+use architect_auth::db::{AuthSeaOrmStorage, Migrator};
+use architect_auth::proto::service::{EmailHistoryRequest, MigrateUserEmailRequest};
+use architect_auth::proto::{AuthFlowError, AuthService};
+use architect_auth::transport::vox::AuthVoxService;
+use auth_server::config::SocialProviderConfig;
+use auth_server::oauth::SocialState;
+use auth_server::social::HttpProviderClient;
+use auth_server::{ServerConfig, server};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
+use sea_orm_migration::MigratorTrait as _;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const PASSWORD: &str = "correct horse battery staple";
+
+type Engine = architect_auth::ArchitectAuth<AuthSeaOrmStorage>;
+
+/// Every sign-in code mailed: to whom, and the code.
+#[derive(Clone, Default)]
+struct Outbox(Arc<Mutex<Vec<(String, String)>>>);
+
+#[async_trait::async_trait]
+impl auth_ui::mailer::LoginMailer for Outbox {
+    async fn send_magic_link(&self, _: &str, _: &str) {}
+    async fn send_login_code(&self, to: &str, code: &str) {
+        self.0.lock().unwrap().push((to.into(), code.into()));
+    }
+}
+
+struct Server {
+    app: axum::Router,
+    auth: Engine,
+    db: DatabaseConnection,
+    mail: Outbox,
+}
+
+/// What a page answered: where it sends the browser, and the session it set.
+struct Page {
+    status: StatusCode,
+    location: String,
+    session: String,
+}
+
+async fn database() -> DatabaseConnection {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let Ok(url) = std::env::var("AUTH_TEST_POSTGRES_URL") else {
+        let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        return Database::connect(options).await.unwrap();
+    };
+    let name = format!(
+        "who{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let db = Database::connect(&url).await.unwrap();
+    for sql in [
+        format!("drop database if exists {name}"),
+        format!("create database {name}"),
+    ] {
+        db.execute(Statement::from_string(db.get_database_backend(), sql))
+            .await
+            .unwrap();
+    }
+    let (prefix, _) = url.rsplit_once('/').unwrap();
+    Database::connect(format!("{prefix}/{name}")).await.unwrap()
+}
+
+async fn server() -> Server {
+    let db = database().await;
+    Migrator::up(&db, None).await.unwrap();
+    let mut config = ServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        base_url: "http://localhost:8080".into(),
+        session_ttl_seconds: 3600,
+        passkey_rp_id: Some("localhost".into()),
+        ..ServerConfig::local()
+    };
+    let provider = |id: &str| SocialProviderConfig {
+        client_id: id.into(),
+        client_secret: "made-up".into(),
+        scopes: vec!["read:user".into()],
+    };
+    config.social.github = Some(provider("github"));
+    config.social.tone3000 = Some(provider("tone3000"));
+    let auth = server::build_engine(&config, AuthSeaOrmStorage::new(db.clone())).unwrap();
+    let mail = Outbox::default();
+    let app = server::app_router_with_senders(
+        &config,
+        auth.clone(),
+        Arc::new(SocialState {
+            config: config.social.clone(),
+            client: Arc::new(HttpProviderClient::new().unwrap()),
+            base_url: config.base_url.clone(),
+            allowed_return_origins: Vec::new(),
+        }),
+        Some(Arc::new(mail.clone())),
+        None,
+    );
+    Server {
+        app,
+        auth,
+        db,
+        mail,
+    }
+}
+
+impl Server {
+    async fn json(&self, path: &str, session: Option<&str>, body: Value) -> (StatusCode, Value) {
+        let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        if let Some(session) = session {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {session}"));
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let answer = self.app.clone().oneshot(request).await.unwrap();
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let body = serde_json::from_slice(&body.unwrap()).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    async fn page(&self, request: axum::http::request::Builder, session: &str, body: &str) -> Page {
+        let request = request
+            .header(header::COOKIE, format!("architect-auth.session={session}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let answer = self.app.clone().oneshot(request).await.unwrap();
+        let of = |name| {
+            let of = answer.headers().get_all(name).iter();
+            of.map(|value| value.to_str().unwrap().to_owned())
+        };
+        Page {
+            status: answer.status(),
+            location: of(header::LOCATION).next().unwrap_or_default(),
+            session: of(header::SET_COOKIE)
+                .find_map(|cookie| {
+                    let value = cookie.strip_prefix("architect-auth.session=")?;
+                    Some(value.split(';').next()?.to_owned())
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    async fn post(&self, path: &str, session: &str, body: &str) -> Page {
+        self.page(Request::post(path), session, body).await
+    }
+
+    async fn sign_up(&self, email: &str) -> (String, uuid::Uuid) {
+        let body = json!({"input": {"email": email, "password": PASSWORD, "name": null,
+            "username": null, "image": null, "metadata_json": null, "ip_address": null,
+            "user_agent": null}});
+        let (status, answer) = self.json("/auth/sign-up/email", None, body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let id = answer["user"]["id"].as_str().unwrap().parse().unwrap();
+        (answer["token"].as_str().unwrap().to_owned(), id)
+    }
+
+    /// Signed in with a mailed code: an account without a password, unless
+    /// it had one.
+    async fn by_code(&self, email: &str) -> String {
+        self.post("/login/code", "", &format!("email={email}"))
+            .await;
+        let code = self.mailed(email);
+        let body = format!("email={email}&code={code}");
+        let page = self.post("/login/code/verify", "", &body).await;
+        assert!(!page.session.is_empty(), "{}", page.location);
+        page.session
+    }
+
+    fn mailed(&self, to: &str) -> String {
+        let mail = self.mail.0.lock().unwrap().clone();
+        let last = mail.into_iter().rev().find(|(at, _)| at == to);
+        last.expect("a code was mailed").1
+    }
+
+    async fn guest(&self) -> String {
+        self.post("/login/guest", "", "").await.session
+    }
+
+    async fn email_of(&self, session: &str) -> Option<String> {
+        let token = session.to_owned();
+        let bundle = self.auth.current_session(CurrentSession { token }).await;
+        bundle.unwrap().user.email
+    }
+
+    async fn confirm(&self, session: &str, how: &str) -> Page {
+        let body = format!("{how}&return_to=%2Faccount%2Fprofile");
+        self.post("/account/confirm", session, &body).await
+    }
+
+    async fn sql(&self, sql: &str) {
+        let backend = self.db.get_database_backend();
+        let done = self
+            .db
+            .execute(Statement::from_string(backend, sql.to_owned()));
+        done.await.unwrap();
+    }
+
+    /// Every way to add or change a way to sign in, tried with `session`:
+    /// the names of those it did not refuse.
+    async fn ways_open_to(&self, session: &str) -> Vec<&'static str> {
+        let mut open = Vec::new();
+        let input = json!({"input": {"session_token": session, "new_email": "call@example.test"}});
+        if self.json("/auth/change-email", None, input).await.0 == StatusCode::OK {
+            open.push("change-email");
+        }
+        let begin = "/account/passkeys/begin";
+        match self.json(begin, Some(session), json!({})).await {
+            (StatusCode::OK, _) => open.push("passkey"),
+            (status, why) => assert_eq!(status, StatusCode::FORBIDDEN, "{why}"),
+        }
+        let to_confirm = |page: &Page| page.location.starts_with("/account/confirm");
+        for (name, path, body) in [
+            (
+                "email page",
+                "/account/email",
+                "new_email=page@example.test",
+            ),
+            ("phone", "/account/phone", "phone_number=%2B15550100000"),
+        ] {
+            let page = self.post(path, session, body).await;
+            assert_eq!(page.status, StatusCode::SEE_OTHER, "{name}");
+            if !to_confirm(&page) {
+                open.push(name);
+            }
+        }
+        let link = "/auth/social/github/start?mode=link&return_to=%2Faccount";
+        if !to_confirm(&self.page(Request::get(link), session, "").await) {
+            open.push("link");
+        }
+        open
+    }
+}
+
+const ALL_WAYS: [&str; 5] = ["change-email", "passkey", "email page", "phone", "link"];
+
+#[tokio::test]
+async fn moving_an_account_to_another_address_takes_an_admin() {
+    let server = server().await;
+    let (person, id) = server.sign_up("person@example.test").await;
+    let (other, _) = server.sign_up("other@example.test").await;
+    let (admin, admin_id) = server.sign_up("admin@example.test").await;
+    let role = Some("admin".to_owned());
+    let made = server
+        .auth
+        .set_user_role_local_trusted(admin_id, role)
+        .await;
+    made.unwrap();
+    let vox = AuthVoxService::new(server.auth.clone());
+
+    let moving = |session: &str| MigrateUserEmailRequest {
+        session_token: session.to_owned(),
+        user_id: id,
+        new_email: "moved@example.test".into(),
+        reason: None,
+    };
+    let asking = |session: &str| EmailHistoryRequest {
+        session_token: session.to_owned(),
+        user_id: id,
+    };
+    // Not a guest, not somebody else, not the person: that is `change_email`.
+    for session in [server.guest().await, other, person.clone()] {
+        let input = json!({"input": {"session_token": session, "user_id": id,
+            "new_email": "moved@example.test", "reason": null}});
+        let (status, _) = server.json("/auth/migrate-user-email", None, input).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let input = json!({"input": {"session_token": session, "user_id": id}});
+        let (status, _) = server.json("/auth/list-email-history", None, input).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for refused in [
+            vox.migrate_user_email(moving(&session)).await.err(),
+            vox.list_email_history(asking(&session)).await.err(),
+            AuthService::migrate_user_email(&server.auth, moving(&session))
+                .await
+                .err(),
+            AuthService::list_email_history(&server.auth, asking(&session))
+                .await
+                .err(),
+        ] {
+            assert_eq!(refused, Some(AuthFlowError::PermissionDenied));
+        }
+    }
+    let email = server.email_of(&person).await;
+    assert_eq!(email.as_deref(), Some("person@example.test"), "unmoved");
+
+    vox.migrate_user_email(moving(&admin)).await.unwrap();
+    let history = vox.list_email_history(asking(&admin)).await.unwrap();
+    assert_eq!(history[0].changed_by, Some(admin_id));
+    let email = server.email_of(&person).await;
+    assert_eq!(email.as_deref(), Some("moved@example.test"));
+}
+
+#[tokio::test]
+async fn the_people_listed_are_those_of_the_callers_organization() {
+    let server = server().await;
+    let (owner, _) = server.sign_up("owner@example.test").await;
+    let (member, member_id) = server.sign_up("member@example.test").await;
+    server.sign_up("stranger@example.test").await;
+    let listed = async |session: &str| {
+        let list = "/auth/list-org-members";
+        server.json(list, Some(session), json!({"token": ""})).await
+    };
+    // In no organization: nobody.
+    for session in [&server.guest().await, &owner] {
+        assert_eq!(listed(session).await, (StatusCode::OK, json!([])));
+    }
+
+    let new = json!({"token": "", "organization": {"name": "Band", "slug": "band",
+        "logo": null, "metadata_json": null}});
+    let (status, made) = server
+        .json("/auth/organization/create", Some(&owner), new)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let org = made["organization"]["id"].as_str().unwrap();
+    let invite = json!({"token": "", "link": {"organization_id": org, "role": "member",
+        "label": null, "expires_at": null, "max_uses": null}});
+    let link = "/auth/organization/invite-link";
+    let (status, link) = server.json(link, Some(&owner), invite).await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    let join = json!({"token": "", "link_token": link["token"]});
+    let (status, joined) = server
+        .json("/auth/organization/join", Some(&member), join)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    for session in [&owner, &member] {
+        let active = json!({"token": "", "organization_id": org});
+        let path = "/auth/organization/set-active";
+        let (status, answer) = server.json(path, Some(session), active).await;
+        assert!(status.is_success(), "{status} {answer}");
+        let (_, people) = listed(session).await;
+        let mut roles: Vec<_> = people.as_array().unwrap().iter().collect();
+        roles.sort_by_key(|person| person["role"].to_string());
+        let roles: Vec<_> = roles
+            .iter()
+            .map(|one| (&one["email"], &one["role"]))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                (&json!("member@example.test"), &json!("member")),
+                (&json!("owner@example.test"), &json!("owner")),
+            ]
+        );
+    }
+
+    // Taken out of it, with it still active in their session.
+    let gone = json!({"token": "", "organization_id": org, "user_id": member_id});
+    let path = "/auth/organization/remove-member";
+    let (status, answer) = server.json(path, Some(&owner), gone).await;
+    assert!(status.is_success(), "{status} {answer}");
+    assert_eq!(listed(&member).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_new_way_to_sign_in_takes_the_password_and_not_only_a_session() {
+    let server = server().await;
+    let (session, _) = server.sign_up("me@example.test").await;
+    let (elsewhere, _) = server.sign_up("elsewhere@example.test").await;
+    assert_eq!(server.ways_open_to(&session).await, [""; 0]);
+    let email = server.email_of(&session).await;
+    assert_eq!(email.as_deref(), Some("me@example.test"), "unchanged");
+
+    for wrong in ["password=not+it", "password=", "code=ABCDEF", ""] {
+        let page = server.confirm(&session, wrong).await;
+        assert!(
+            page.location.contains("error="),
+            "{wrong}: {}",
+            page.location
+        );
+    }
+    assert_eq!(
+        server.ways_open_to(&session).await,
+        [""; 0],
+        "none of it was right"
+    );
+
+    let password = format!("password={}", PASSWORD.replace(' ', "+"));
+    let page = server.confirm(&session, &password).await;
+    assert!(
+        page.location.starts_with("/account/profile"),
+        "{}",
+        page.location
+    );
+    assert_eq!(server.ways_open_to(&session).await, ALL_WAYS);
+    // It was that session, and only that one.
+    assert_eq!(server.ways_open_to(&elsewhere).await, [""; 0]);
+    let (_, renewed) = server
+        .json("/auth/refresh", None, json!({"token": session}))
+        .await;
+    let renewed = renewed["token"].as_str().unwrap();
+    assert_eq!(server.ways_open_to(renewed).await, [""; 0]);
+
+    // For ten minutes.
+    server.confirm(renewed, &password).await;
+    let ago = match server.db.get_database_backend() {
+        sea_orm::DbBackend::Postgres => "expires_at - interval '11 minutes'",
+        _ => "strftime('%Y-%m-%dT%H:%M:%f+00:00', expires_at, '-11 minutes')",
+    };
+    server
+        .sql(&format!("update auth_verifications set expires_at = {ago}"))
+        .await;
+    assert_eq!(server.ways_open_to(renewed).await, [""; 0], "too long ago");
+}
+
+#[tokio::test]
+async fn an_account_without_a_password_confirms_with_a_code_sent_to_its_address() {
+    let server = server().await;
+    let session = server.by_code("me@example.test").await;
+    let theirs = server.by_code("other@example.test").await;
+    server.sql("delete from auth_verifications").await;
+    for session in [&session, &theirs] {
+        let page = server
+            .post("/account/confirm/send", session, "return_to=%2Faccount")
+            .await;
+        assert!(!page.location.contains("error="), "{}", page.location);
+    }
+    let code = |to: &str| format!("code={}", server.mailed(to));
+
+    server.confirm(&session, &code("other@example.test")).await;
+    assert_eq!(
+        server.ways_open_to(&session).await,
+        [""; 0],
+        "somebody else's code"
+    );
+    server.confirm(&session, &code("me@example.test")).await;
+    assert_eq!(server.ways_open_to(&session).await, ALL_WAYS);
+
+    // One with neither has nothing to confirm with.
+    let guest = server.guest().await;
+    server.confirm(&guest, "password=&code=").await;
+    assert_eq!(server.ways_open_to(&guest).await, [""; 0]);
+}
+
+#[tokio::test]
+async fn a_provider_nobody_signs_in_with_is_linked_as_before() {
+    let server = server().await;
+    let (session, _) = server.sign_up("me@example.test").await;
+    let link = "/auth/social/tone3000/start?mode=link&return_to=%2Faccount";
+    let page = server.page(Request::get(link), &session, "").await;
+    assert!(page.location.starts_with("https://"), "{}", page.location);
+}
