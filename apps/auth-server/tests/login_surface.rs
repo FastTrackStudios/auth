@@ -595,6 +595,22 @@ async fn the_sign_in_page_says_how_you_signed_in_last_time() {
 
 // ── The second factor, on every route ────────────────────────────────
 
+/// Confirm it's them, as a way into the account being added asks.
+async fn confirm(app: &axum::Router, token: &str) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/account/confirm")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("password=correct+horse+battery+staple"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
 #[tokio::test]
 async fn a_mailed_code_still_owes_the_second_factor() {
     // Two-factor used to guard the password form and nothing else, so
@@ -603,6 +619,7 @@ async fn a_mailed_code_still_owes_the_second_factor() {
     let token = signed_up(&app, "ada@example.com").await;
 
     // Enrol through the pages.
+    confirm(&app, &token).await;
     let response = app
         .clone()
         .oneshot(

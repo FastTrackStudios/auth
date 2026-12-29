@@ -88,6 +88,22 @@ async fn get(app: &axum::Router, uri: &str, token: Option<&str>) -> (StatusCode,
 }
 
 /// Post a form and return the `Location` the server redirects to.
+/// Confirm it's them, as a way into the account being added asks.
+async fn confirm(app: &axum::Router, token: &str) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/account/confirm")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("password=correct+horse+battery+staple"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
 async fn post(
     app: &axum::Router,
     uri: &str,
@@ -393,6 +409,7 @@ async fn a_linked_agent_inherits_the_owners_organizations_up_to_the_cap() {
     assert!(page.contains("not in any organization yet"));
 
     // Owner is not a cap on offer, and linking yourself is refused.
+    confirm(&app, &owner).await;
     let (_, location) = post(
         &app,
         "/account/agents/link",

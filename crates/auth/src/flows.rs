@@ -587,6 +587,7 @@ pub mod api_keys {
             &self,
             input: CreateApiKey,
         ) -> Result<ApiKeyBundle, AuthFlowError> {
+            self.require_confirmed(&input.session_token).await?;
             validate_json(input.permissions_json.as_deref(), "permissions_json")?;
             validate_json(input.metadata_json.as_deref(), "metadata_json")?;
             let session = self
@@ -9185,6 +9186,7 @@ pub mod email_password {
                 .expect("session bearer mcp authorization");
             assert_eq!(session_bearer.session_id, Some(owner.session.id));
 
+            confirm(&auth, &owner.token).await;
             let api_key = auth
                 .create_api_key(CreateApiKey {
                     session_token: owner.token,
@@ -9733,6 +9735,13 @@ pub mod email_password {
                 .expect("build auth")
         }
 
+        /// Confirm `session_token`'s person, who has the usual password.
+        async fn confirm(auth: &ArchitectAuth<MemoryStorage>, session_token: &str) {
+            auth.confirm_session(session_token, "correct horse battery staple")
+                .await
+                .expect("confirm");
+        }
+
         /// Register a passkey the way a browser would.
         async fn register_passkey(
             auth: &ArchitectAuth<MemoryStorage>,
@@ -9864,6 +9873,7 @@ pub mod email_password {
             // unqualified, so all of them owe it.
             let auth = passkey_auth();
             let person = user(&auth, "ada@example.com").await;
+            confirm(&auth, &person.token).await;
             let enrollment = auth
                 .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
                     session_token: person.token.clone(),
@@ -10631,6 +10641,7 @@ pub mod email_password {
                 .await
                 .expect("create user");
 
+            confirm(&auth, &bundle.token).await;
             let created = auth
                 .create_api_key(CreateApiKey {
                     session_token: bundle.token.clone(),
@@ -10729,6 +10740,7 @@ pub mod email_password {
                 .await;
             assert!(matches!(disabled, Err(AuthFlowError::InvalidCredentials)));
 
+            confirm(&auth, &bundle.token).await;
             let delete_me = auth
                 .create_api_key(CreateApiKey {
                     session_token: bundle.token.clone(),
@@ -10775,6 +10787,7 @@ pub mod email_password {
                 .await;
             assert!(matches!(expired, Err(AuthFlowError::InvalidCredentials)));
 
+            confirm(&auth, &bundle.token).await;
             let limited = auth
                 .create_api_key(CreateApiKey {
                     session_token: bundle.token,
@@ -10833,6 +10846,7 @@ pub mod email_password {
             assert!(session_bearer.session.is_some());
             assert!(session_bearer.api_key.is_none());
 
+            confirm(&auth, &bundle.token).await;
             let api_key = auth
                 .create_api_key(CreateApiKey {
                     session_token: bundle.token.clone(),
@@ -11043,6 +11057,7 @@ pub mod email_password {
             let auth = auth();
             let person = user(&auth, "ada@example.com").await;
 
+            confirm(&auth, &person.token).await;
             let enrollment = auth
                 .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
                     session_token: person.token.clone(),
@@ -11130,6 +11145,7 @@ pub mod email_password {
         async fn fumbling_the_second_factor_locks_you_out_only_for_a_while() {
             let auth = auth();
             let person = user(&auth, "ada@example.com").await;
+            confirm(&auth, &person.token).await;
             let enrollment = auth
                 .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
                     session_token: person.token.clone(),
@@ -12870,6 +12886,7 @@ pub mod email_password {
             let secret = "OBWGC2LOFVZXI4TJNZTS243FMNZGK5BNGEZDG";
             let totp = test_totp(secret);
 
+            confirm(&auth, &bundle.token).await;
             auth.start_two_factor_setup(StartTwoFactorSetup {
                 session_token: bundle.token.clone(),
                 secret_ciphertext: secret.into(),
@@ -12967,6 +12984,7 @@ pub mod email_password {
             let secret = "OBWGC2LOFVZXI4TJNZTS243FMNZGK5BNGEZDG";
             let code = test_totp(secret).generate_current().expect("generate totp");
 
+            confirm(&auth, &bundle.token).await;
             auth.start_two_factor_setup(StartTwoFactorSetup {
                 session_token: bundle.token.clone(),
                 secret_ciphertext: secret.into(),
@@ -17754,6 +17772,7 @@ pub mod organizations {
             &self,
             input: LinkAgent,
         ) -> Result<auth_proto::AuthAgentLink, AuthFlowError> {
+            self.require_confirmed(&input.session_token).await?;
             let session = self
                 .current_session(CurrentSession {
                     token: input.session_token,
@@ -19386,6 +19405,7 @@ pub mod two_factor {
             &self,
             input: StartTwoFactorSetup,
         ) -> Result<(), AuthFlowError> {
+            self.require_confirmed(&input.session_token).await?;
             let session = self
                 .current_session(CurrentSession {
                     token: input.session_token,

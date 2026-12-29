@@ -74,6 +74,14 @@ r[auth.sessions.revoke-other]
 An authenticated caller MUST be able to revoke all of their other
 sessions while preserving the current session.
 
+r[auth.sessions.confirmed]
+Adding or changing a way into an account MUST ask the caller to have
+confirmed that session with the password, or with a code mailed to the
+account where it has no password, within the last ten minutes. That is: its
+email address and phone number, passkeys, wallets, linked providers, API
+keys, linked agents and switching on the second factor. For a session that is not
+confirmed the answer MUST be `VerificationRequired`, and nothing changes.
+
 r[auth.sessions.plugin-descriptor]
 The session management capability MUST be represented by an Architect
 auth plugin descriptor with a stable id, upstream parity target,

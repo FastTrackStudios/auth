@@ -1,9 +1,10 @@
 //! "Is it still you?": a session confirmed within the last few minutes.
 //!
 //! Being signed in is enough to use an account. It is not enough to add or
-//! change a way to sign in to it, which outlives the session: that asks for
-//! the password again, or, from an account without one, for a code sent to
-//! its address. The calls that need it say so with
+//! change a way into it, which outlives the session (a way to sign in, an API
+//! key, an agent, a second factor): that asks for the password again, or, from
+//! an account without one, for a code sent to its address. The calls that need
+//! it say so with
 //! [`AuthFlowError::VerificationRequired`].
 
 use auth_proto::{AuthFlowError, AuthVerificationCreate};
@@ -92,6 +93,7 @@ where
             .map(|_| ())
     }
 
+    // r[impl auth.sessions.confirmed]
     /// Refuse a session that wasn't confirmed lately.
     ///
     /// # Errors

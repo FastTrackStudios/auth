@@ -299,6 +299,8 @@ pub trait OrganizationService {
     /// inherits the caller's memberships as they change, so joining an
     /// organization never needs a second invitation for the agent. The
     /// cap is `admin` or `member`; owner is never inheritable.
+    /// `VerificationRequired` unless the person confirmed lately, on the
+    /// account's own page.
     #[http(path = "organization/agents/link")]
     async fn link_agent(
         &self,

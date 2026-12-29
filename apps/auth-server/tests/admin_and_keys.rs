@@ -45,6 +45,25 @@ async fn app() -> (axum::Router, DatabaseConnection) {
     (app, db)
 }
 
+/// Confirm it's them, as a way into the account being added asks.
+async fn confirm(app: &axum::Router, token: &str) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/account/confirm")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "password={}",
+                    auth_server::dev::DEV_PASSWORD
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
 async fn sign_in(app: &axum::Router, email: &str) -> String {
     let response = app
         .clone()
@@ -259,6 +278,7 @@ async fn banning_shows_on_the_list_and_unbanning_takes_it_off() {
 async fn a_key_is_shown_once_and_then_only_by_its_prefix() {
     let (app, _) = app().await;
     let grace = sign_in(&app, "grace@local.test").await;
+    confirm(&app, &grace).await;
 
     let (status, _) = get(&app, "/account/api-keys", Some(&grace)).await;
     assert_eq!(status, StatusCode::OK);
@@ -290,6 +310,7 @@ async fn a_key_is_shown_once_and_then_only_by_its_prefix() {
 async fn revoking_keeps_the_record_and_deleting_removes_it() {
     let (app, _) = app().await;
     let grace = sign_in(&app, "grace@local.test").await;
+    confirm(&app, &grace).await;
     let (_, _, page) = post(
         &app,
         "/account/api-keys",
@@ -335,6 +356,7 @@ async fn revoking_keeps_the_record_and_deleting_removes_it() {
 async fn one_persons_keys_are_not_another_persons() {
     let (app, _) = app().await;
     let grace = sign_in(&app, "grace@local.test").await;
+    confirm(&app, &grace).await;
     let alan = sign_in(&app, "alan@local.test").await;
 
     post(

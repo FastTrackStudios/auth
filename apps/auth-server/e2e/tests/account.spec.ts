@@ -96,7 +96,7 @@ test.describe("two-factor", () => {
   }) => {
     // Its own account: enrolling changes how this person signs in.
     await signUpFresh(page);
-    await page.goto("/account/two-factor");
+    await confirmIn(page, "/account/two-factor");
     await expect(page.getByText(/Anyone with your password/)).toBeVisible();
 
     await page.getByRole("button", { name: /set up two-factor/i }).click();
@@ -126,7 +126,7 @@ test.describe("api keys", () => {
     // server as the same person, so a fixed name leaves two identical
     // rows and the cell lookup below matches both.
     const name = `Playwright key ${crypto.randomUUID().slice(0, 8)}`;
-    await page.goto("/account/api-keys");
+    await confirmIn(page, "/account/api-keys");
     await page.getByLabel("Name").fill(name);
     await page.getByRole("button", { name: /create key/i }).click();
 
@@ -143,7 +143,7 @@ test.describe("api keys", () => {
 
   test("revoking marks the row and keeps it", async ({ page }) => {
     await signUpFresh(page);
-    await page.goto("/account/api-keys");
+    await confirmIn(page, "/account/api-keys");
     await page.getByLabel("Name").fill("Leaked key");
     await page.getByRole("button", { name: /create key/i }).click();
 

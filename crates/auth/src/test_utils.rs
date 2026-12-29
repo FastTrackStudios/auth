@@ -349,6 +349,11 @@ mod tests {
             .create_team(&signed_in.token, organization.organization.id, "Platform")
             .await
             .expect("create team");
+        harness
+            .auth
+            .confirm_session(&signed_in.token, TEST_PASSWORD)
+            .await
+            .expect("confirm");
         let api_key = harness
             .create_api_key(&signed_in.token, Some(r#"{"team":["create"]}"#.into()))
             .await

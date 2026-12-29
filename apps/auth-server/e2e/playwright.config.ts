@@ -71,7 +71,8 @@ export default defineConfig({
     {
       // `--release` would be faster to run and much slower to build; these
       // are IO-bound against sqlite either way.
-      command: "cargo run -p auth-server",
+      // The log is where the mail goes, codes included (`confirm.spec.ts`).
+      command: "cargo run -p auth-server 2>&1 | tee apps/auth-server/e2e/server.log",
       url: `${BASE_URL}/healthz`,
       reuseExistingServer: !process.env.CI,
       timeout: 300_000,

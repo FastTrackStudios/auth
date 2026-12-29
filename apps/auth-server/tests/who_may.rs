@@ -218,7 +218,7 @@ impl Server {
         done.await.unwrap();
     }
 
-    /// Every way to add or change a way to sign in, tried with `session`:
+    /// Every way to add or change a way into the account, tried with `session`:
     /// the names of those it did not refuse.
     async fn ways_open_to(&self, session: &str) -> Vec<&'static str> {
         let mut open = Vec::new();
@@ -239,10 +239,26 @@ impl Server {
                 "new_email=page@example.test",
             ),
             ("phone", "/account/phone", "phone_number=%2B15550100000"),
+            (
+                "agent",
+                "/account/agents/link",
+                "agent_email=agent%40example.test&max_role=member",
+            ),
         ] {
             let page = self.post(path, session, body).await;
             assert_eq!(page.status, StatusCode::SEE_OTHER, "{name}");
             if !to_confirm(&page) {
+                open.push(name);
+            }
+        }
+        for (name, path) in [
+            ("api key", "/account/api-keys"),
+            ("second factor", "/account/two-factor/enroll"),
+        ] {
+            let page = self.post(path, session, "name=key").await;
+            // Shown on the page itself where it is made.
+            if !to_confirm(&page) {
+                assert_eq!(page.status, StatusCode::OK, "{name}: {}", page.location);
                 open.push(name);
             }
         }
@@ -254,7 +270,16 @@ impl Server {
     }
 }
 
-const ALL_WAYS: [&str; 5] = ["change-email", "passkey", "email page", "phone", "link"];
+const ALL_WAYS: [&str; 8] = [
+    "change-email",
+    "passkey",
+    "email page",
+    "phone",
+    "agent",
+    "api key",
+    "second factor",
+    "link",
+];
 
 #[tokio::test]
 async fn moving_an_account_to_another_address_takes_an_admin() {
@@ -373,6 +398,7 @@ async fn the_people_listed_are_those_of_the_callers_organization() {
     assert_eq!(listed(&member).await.0, StatusCode::FORBIDDEN);
 }
 
+// r[verify auth.sessions.confirmed]
 #[tokio::test]
 async fn a_new_way_to_sign_in_takes_the_password_and_not_only_a_session() {
     let server = server().await;
