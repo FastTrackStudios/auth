@@ -41,7 +41,7 @@ use auth_proto::{
     OrganizationServiceHttpClient, SignInEmailPassword, SignUpEmailPassword,
 };
 use auth_server::{ServerConfig, server};
-use sea_orm::Database;
+use sea_orm::{ConnectionTrait as _, Database};
 use sea_orm_migration::MigratorTrait;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -80,6 +80,14 @@ async fn engine() -> (
         .await
         .expect("connect in-memory sqlite");
     Migrator::up(&db, None).await.expect("migrate");
+    // Everybody here has a proven address: what an unproven one may not do
+    // is in `who_may.rs`.
+    db.execute_unprepared(
+        "create trigger proven after insert on auth_users begin \
+         update auth_users set email_verified = 1 where id = new.id; end",
+    )
+    .await
+    .expect("prove every address");
     let config = test_config();
     let auth = server::build_engine(&config, AuthSeaOrmStorage::new(db)).expect("build engine");
     (config, auth)

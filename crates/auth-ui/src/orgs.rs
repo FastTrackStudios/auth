@@ -18,6 +18,7 @@
 //! being told what for is how invitations go unaccepted. The preview
 //! reveals nothing that the holder of the link does not already have.
 
+use architect_auth::proto::AuthFlowError;
 use architect_auth::{
     AcceptInvitation, AddTeamMember, AuthStorage, CancelInvitation, ClaimInvitation,
     CreateInvitation, CreateInviteLink, CreateOrganization, CreateTeam, CurrentSession,
@@ -172,7 +173,7 @@ where
     // that cannot be read is no reason to refuse the page somebody came
     // here to see, so a failure shows no invitations rather than no
     // organizations.
-    let invitations = pending_invitations(&state, &headers).await;
+    let (invitations, unproven) = pending_invitations(&state, &headers).await;
     let agents = linked_agents(&state, &headers).await;
     crate::settings::document(
         "Organizations",
@@ -183,6 +184,7 @@ where
             OrgsView {
                 rows,
                 invitations,
+                unproven,
                 agents,
                 flash: Flash::from_query(q.ok.as_deref(), q.error.as_deref()),
             }
@@ -286,28 +288,30 @@ where
     }
 }
 
-/// Invitations addressed to the signed-in person, named where possible.
+/// Invitations addressed to the signed-in person, named where possible, and
+/// whether their address has to be confirmed before they see any.
 ///
 /// The organization's name needs a read the invitee is not entitled to
 /// — they are not a member yet — so it is looked up directly rather
 /// than through `get_organization`. Asking somebody to accept something
 /// identified only by a uuid is not an invitation; the id is the
 /// fallback, not the plan.
-async fn pending_invitations<S>(state: &UiState<S>, headers: &HeaderMap) -> Vec<MyInvitationRow>
+async fn pending_invitations<S>(
+    state: &UiState<S>,
+    headers: &HeaderMap,
+) -> (Vec<MyInvitationRow>, bool)
 where
     S: AuthStorage,
 {
     let Some(token) = token_of(headers, &state.cookie) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let Ok(invitations) = state
-        .auth
-        .list_my_invitations(ListMyInvitations {
-            session_token: token,
-        })
-        .await
-    else {
-        return Vec::new();
+    let mine = state.auth.list_my_invitations(ListMyInvitations {
+        session_token: token,
+    });
+    let invitations = match mine.await {
+        Ok(invitations) => invitations,
+        Err(error) => return (Vec::new(), error == AuthFlowError::VerificationRequired),
     };
     let mut rows = Vec::with_capacity(invitations.len());
     for invitation in invitations {
@@ -325,7 +329,7 @@ where
             role: invitation.role,
         });
     }
-    rows
+    (rows, false)
 }
 
 /// `POST /orgs`
@@ -1063,6 +1067,10 @@ where
     };
     match outcome {
         Ok(()) => flash_to("/orgs", &Flash::Ok("You have joined.".into())),
+        Err(AuthFlowError::VerificationRequired) => flash_to(
+            &crate::profile::path(&back),
+            &Flash::Error("Confirm your address first.".into()),
+        ),
         Err(error) => flash_to(&back, &Flash::Error(message(&error))),
     }
 }

@@ -5421,7 +5421,12 @@ pub mod email_password {
                 .await
                 .expect("remove");
 
-            // Claim: the caller's address is the entitlement.
+            // Claim: the caller's address is the entitlement, once proven.
+            band.auth
+                .storage
+                .mark_email_verified(outsider.id, &outsider.email)
+                .await
+                .expect("prove the address");
             let named = band
                 .invite(&band.owner.app, &outsider.email)
                 .await
@@ -13427,22 +13432,10 @@ pub mod phone_number {
             input: VerifyPhoneNumberOtp,
         ) -> Result<PhoneNumberVerification, AuthFlowError> {
             let phone_number = normalize_phone_number(&input.phone_number)?;
-            let identifier = phone_identifier(&phone_number);
-            let guess = self.count_try(&CODES, &phone_number).await?;
-            let value_hash = hash_token(&self.config.secret, &input.otp);
-            let verification = self
-                .storage
-                .find_verification(&identifier, &value_hash)
-                .await?
-                .ok_or(AuthFlowError::InvalidCredentials)?;
-            if verification.expires_at <= Utc::now() {
-                return Err(AuthFlowError::InvalidCredentials);
-            }
-            self.storage.delete_verification(verification.id).await?;
-            self.forgive(guess).await?;
+            self.use_phone_code(&phone_number, &input.otp).await?;
 
-            let user = if let Some(user) = self.find_user_by_phone_number(&phone_number).await? {
-                set_user_phone_number(self, user, &phone_number, true).await?
+            let user = if let Some(user) = self.whose_phone_number(&phone_number).await? {
+                user
             } else {
                 self.storage
                     .create_user(AuthUserCreate {
@@ -13498,6 +13491,66 @@ pub mod phone_number {
             }
         }
 
+        /// Prove with a texted `code` that the number is the signed-in
+        /// person's, and put it on their account.
+        ///
+        /// # Errors
+        ///
+        /// `InvalidCredentials` when the code isn't right. `InvalidInput`
+        /// when the number is another account's.
+        // r[impl auth.phone.proven]
+        pub async fn confirm_phone_number(
+            &self,
+            session_token: &str,
+            phone_number: &str,
+            code: &str,
+        ) -> Result<AuthUser, AuthFlowError> {
+            let user = self.session_caller(session_token).await?;
+            let phone_number = normalize_phone_number(phone_number)?;
+            // Only what was put on the account with a confirmation first
+            // (`update_phone_number`): a new way in.
+            if user_phone_number(&user)?.as_deref() != Some(&phone_number) {
+                return Err(AuthFlowError::InvalidCredentials);
+            }
+            self.use_phone_code(&phone_number, code).await?;
+            self.refuse_anothers_number(&user, &phone_number).await?;
+            set_user_phone_number(self, user, &phone_number, true).await
+        }
+
+        /// The texted `code`, used up.
+        async fn use_phone_code(
+            &self,
+            phone_number: &str,
+            code: &str,
+        ) -> Result<(), AuthFlowError> {
+            let guess = self.count_try(&CODES, phone_number).await?;
+            let value_hash = hash_token(&self.config.secret, code);
+            let verification = self
+                .storage
+                .find_verification(&phone_identifier(phone_number), &value_hash)
+                .await?
+                .ok_or(AuthFlowError::InvalidCredentials)?;
+            if verification.expires_at <= Utc::now() {
+                return Err(AuthFlowError::InvalidCredentials);
+            }
+            self.storage.delete_verification(verification.id).await?;
+            self.forgive(guess).await
+        }
+
+        // r[impl auth.phone.duplicate]
+        async fn refuse_anothers_number(
+            &self,
+            user: &AuthUser,
+            phone_number: &str,
+        ) -> Result<(), AuthFlowError> {
+            match self.whose_phone_number(phone_number).await? {
+                Some(other) if other.id != user.id => Err(AuthFlowError::InvalidInput(
+                    "phone number already exists".into(),
+                )),
+                _ => Ok(()),
+            }
+        }
+
         // r[impl auth.phone.update]
         // r[impl auth.phone.duplicate]
         pub async fn update_phone_number(
@@ -13511,13 +13564,8 @@ pub mod phone_number {
                 })
                 .await?;
             let phone_number = normalize_phone_number(&input.phone_number)?;
-            if let Some(existing) = self.find_user_by_phone_number(&phone_number).await?
-                && existing.id != bundle.user.id
-            {
-                return Err(AuthFlowError::InvalidInput(
-                    "phone number already exists".into(),
-                ));
-            }
+            self.refuse_anothers_number(&bundle.user, &phone_number)
+                .await?;
             set_user_phone_number(self, bundle.user, &phone_number, false).await
         }
 
@@ -13529,13 +13577,17 @@ pub mod phone_number {
             }
         }
 
-        async fn find_user_by_phone_number(
+        /// The account the number was proven for. One that only says it has
+        /// it is not found.
+        async fn whose_phone_number(
             &self,
             phone_number: &str,
         ) -> Result<Option<AuthUser>, AuthFlowError> {
             let (users, _) = self.storage.list_users(0, 10_000).await?;
             for user in users {
-                if user_phone_number(&user)?.as_deref() == Some(phone_number) {
+                if user_phone_number(&user)?.as_deref() == Some(phone_number)
+                    && user_phone_number_verified(&user)?
+                {
                     return Ok(Some(user));
                 }
             }
@@ -13637,11 +13689,10 @@ pub mod phone_number {
 
     /// Whether the number on an account has been confirmed.
     ///
-    /// `update_phone_number` attaches a number *unverified* — the
-    /// engine will not let two accounts claim one, so the number has to
-    /// be taken before a code can prove it. A page that showed the two
-    /// states identically would be telling somebody a recovery route
-    /// works when it has never been tested.
+    /// `update_phone_number` attaches a number *unverified*, and any
+    /// account may say it has it; one account proves it. A page that
+    /// showed the two states identically would be telling somebody a
+    /// recovery route works when it has never been tested.
     ///
     /// # Errors
     ///
@@ -17246,6 +17297,12 @@ pub mod organizations {
         /// An account with no address (a guest) is invited to nothing
         /// rather than an error: there is no address an invitation could
         /// have been sent to.
+        ///
+        /// # Errors
+        ///
+        /// `VerificationRequired`: nobody has shown yet that the address is
+        /// theirs ([`Self::confirm_address`]).
+        // r[impl auth.org.invite-address]
         pub async fn list_my_invitations(
             &self,
             input: ListMyInvitations,
@@ -17258,6 +17315,9 @@ pub mod organizations {
             let Some(email) = session.user.email else {
                 return Ok(Vec::new());
             };
+            if !session.user.email_verified {
+                return Err(AuthFlowError::VerificationRequired);
+            }
             self.storage
                 .list_pending_invitations_for_email(&email)
                 .await
@@ -17510,6 +17570,10 @@ pub mod organizations {
                 .is_some_and(|mine| mine.eq_ignore_ascii_case(&invitation.email));
             if !addressed_to_me {
                 return Err(AuthFlowError::InvalidCredentials);
+            }
+            // r[impl auth.org.invite-address]
+            if !caller.email_verified {
+                return Err(AuthFlowError::VerificationRequired);
             }
             if self
                 .storage

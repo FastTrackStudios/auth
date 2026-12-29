@@ -13,7 +13,8 @@
 //! signed into has a session to rate-limit against; sign-in does not.
 //! The engine supports both — this page picks the safe one.
 
-use architect_auth::{AuthStorage, CurrentSession, SendPhoneNumberOtp, VerifyPhoneNumberOtp};
+use architect_auth::proto::AuthFlowError;
+use architect_auth::{AuthStorage, CurrentSession, SendPhoneNumberOtp};
 use axum::Form;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -26,6 +27,7 @@ use crate::profile::{FlashLine, message};
 use crate::settings::Nav;
 
 const PATH: &str = "/account/phone";
+const NO_TEXTS: &str = "This server can't send texts, so a number can't be confirmed here.";
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct PageQuery {
@@ -85,6 +87,7 @@ where
                 .unwrap_or(false),
                 pending: q.phone_number.unwrap_or_default(),
                 sent: q.sent.is_some(),
+                texts: state.sms.is_some(),
                 flash: Flash::from_query(q.ok.as_deref(), q.error.as_deref()),
             }
         },
@@ -100,17 +103,15 @@ pub async fn send_code<S>(
 where
     S: AuthStorage,
 {
-    if token_of(&headers, &state.cookie).is_none() {
-        return sign_in_first(PATH);
-    }
     let Some(token) = token_of(&headers, &state.cookie) else {
         return sign_in_first(PATH);
     };
+    let Some(sms) = &state.sms else {
+        return flash_to(PATH, &Flash::Error(NO_TEXTS.into()));
+    };
     let number = form.phone_number.trim().to_owned();
-    // Claimed first, unverified. `verify_phone_number_otp` attaches the
-    // number to whichever account already holds it and **creates a new
-    // one** when nobody does — so verifying before claiming would mint
-    // a stray account and then refuse to give the number to this one.
+    // Claimed first, unverified: that takes a session confirmed just now,
+    // and `confirm_phone_number` proves only what was claimed.
     if let Err(error) = state
         .auth
         .update_phone_number(architect_auth::UpdatePhoneNumber {
@@ -129,10 +130,7 @@ where
         .await
     {
         Ok(verification) => {
-            state
-                .sms
-                .send_login_code(&number, &verification.token)
-                .await;
+            sms.send_login_code(&number, &verification.token).await;
             axum::response::Redirect::to(&format!(
                 "{PATH}?sent=1&phone_number={}",
                 architect_auth::percent::encode_component(&number)
@@ -152,27 +150,18 @@ pub async fn verify<S>(
 where
     S: AuthStorage,
 {
-    if token_of(&headers, &state.cookie).is_none() {
+    let Some(token) = token_of(&headers, &state.cookie) else {
         return sign_in_first(PATH);
-    }
-    match state
-        .auth
-        .verify_phone_number_otp(VerifyPhoneNumberOtp {
-            phone_number: form.phone_number.trim().to_owned(),
-            // Uppercased for the same reason the emailed code is:
-            // generated codes are uppercase and a phone keyboard will
-            // not capitalise.
-            otp: form.code.trim().to_uppercase(),
-            // Never a sign-in from this page. See the module docs.
-            create_session: false,
-            ip_address: None,
-            user_agent: None,
-        })
-        .await
-    {
-        // The number was already attached when the code was sent; this
-        // is what marks it confirmed.
+    };
+    // Uppercased for the same reason the emailed code is: generated codes
+    // are uppercase and a phone keyboard will not capitalise.
+    let code = form.code.trim().to_uppercase();
+    let number = form.phone_number.trim();
+    match state.auth.confirm_phone_number(&token, number, &code).await {
         Ok(_) => flash_to(PATH, &Flash::Ok("Phone number confirmed.".into())),
+        Err(error @ AuthFlowError::InvalidInput(_)) => {
+            flash_to(PATH, &Flash::Error(message(&error)))
+        }
         Err(_) => flash_to(
             PATH,
             &Flash::Error("That code is wrong or has expired. Ask for another.".into()),
@@ -186,6 +175,7 @@ fn PhoneView(
     verified: bool,
     pending: String,
     sent: bool,
+    texts: bool,
     flash: Option<Flash>,
 ) -> Element {
     rsx! {
@@ -201,7 +191,9 @@ fn PhoneView(
         }
         FlashLine { flash }
 
-        if sent {
+        if !texts {
+            p { class: "hint", "{NO_TEXTS}" }
+        } else if sent {
             p { class: "hint", "We sent a code to {pending}." }
             form { method: "post", action: "{PATH}/verify", class: "stack",
                 input { r#type: "hidden", name: "phone_number", value: "{pending}" }

@@ -1,23 +1,6 @@
-import { readFileSync } from "node:fs";
-
 import type { Page } from "@playwright/test";
 
-import { PASSWORD, expect, sheet, signUpFresh, test } from "./fixtures";
-
-/** Where `playwright.config.ts` has the server write; mail goes there too, having no host. */
-const SERVER_LOG = process.env.AUTH_E2E_LOG ?? "server.log";
-
-/** The newest code mailed to `email`. */
-async function mailedCode(email: string): Promise<string> {
-  const log = () => readFileSync(SERVER_LOG, "utf8").replace(/\x1b\[[0-9;]*m/g, "");
-  let code = "";
-  await expect(() => {
-    const lines = log().split("\n").filter((l) => l.includes(email) && l.includes("is your sign-in code"));
-    code = lines.at(-1)?.match(/subject="(\S+) is your sign-in code/)?.[1] ?? "";
-    expect(code).not.toBe("");
-  }).toPass();
-  return code;
-}
+import { PASSWORD, expect, mailedCode, sheet, signUpFresh, test } from "./fixtures";
 
 async function changeAddress(page: Page, to: string) {
   await page.getByLabel("New address").fill(to);

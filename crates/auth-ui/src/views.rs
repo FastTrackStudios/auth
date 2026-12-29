@@ -107,6 +107,7 @@ pub struct LinkRow {
 pub fn OrgsView(
     rows: Vec<OrgRow>,
     invitations: Vec<MyInvitationRow>,
+    unproven: bool,
     agents: Vec<AgentRow>,
     flash: Option<Flash>,
 ) -> Element {
@@ -118,6 +119,15 @@ pub fn OrgsView(
         // settled — and until this panel existed an invitation was
         // reachable only through the link it arrived in, so losing the
         // link lost the invitation.
+        if unproven {
+            section { class: "panel",
+                h2 { "Invitations" }
+                p { class: "hint", "Confirm your address to see the invitations sent to it." }
+                p {
+                    a { href: "/account/profile?return_to=%2Forgs#email", class: "button", "Confirm your address" }
+                }
+            }
+        }
         if !invitations.is_empty() {
             section { class: "panel",
                 h2 { "Invitations" }

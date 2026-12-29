@@ -287,11 +287,9 @@ async fn a_number_is_only_saved_after_a_code_comes_back() {
     assert!(to.contains("447700900000"), "{to}");
 
     // The number is claimed straight away and marked unconfirmed. It
-    // has to be: `verify_phone_number_otp` attaches the number to
-    // whoever already holds it and mints a NEW account when nobody
-    // does, so verifying before claiming would create a stray user and
-    // then refuse to give this account the number. What the page must
-    // not do is imply the number works before it has been tested.
+    // has to be: only a number the account says it has is proven for it.
+    // What the page must not do is imply the number works before it has
+    // been tested.
     let before = get(&app, "/account/phone", Some(&session)).await;
     assert!(
         before.body.contains("not confirmed yet"),
@@ -325,6 +323,36 @@ async fn a_number_is_only_saved_after_a_code_comes_back() {
         after.body
     );
     assert!(after.body.contains("447700900000"), "{:.400}", after.body);
+}
+
+#[tokio::test]
+async fn a_server_that_sends_no_texts_says_so_and_asks_for_no_number() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    Migrator::up(&db, None).await.unwrap();
+    let config = test_config();
+    let auth = server::build_engine(&config, AuthSeaOrmStorage::new(db)).unwrap();
+    let social = Arc::new(auth_server::oauth::SocialState::disabled());
+    let app = server::app_router_with_senders(&config, auth, social, None, None);
+    let input = serde_json::json!({ "input": { "email": "ada@example.com", "password": "correct horse battery staple" } });
+    let (_, json, _) = post_json(&app, "/auth/sign-up/email", input).await;
+    let session = json["token"].as_str().unwrap();
+    let password = "password=correct+horse+battery+staple";
+    post(&app, "/account/confirm", Some(session), password).await;
+
+    let page = get(&app, "/account/phone", Some(session)).await;
+    assert!(page.body.contains("t send texts"), "{}", page.body);
+    assert!(
+        !page.body.contains("name=\"phone_number\""),
+        "{}",
+        page.body
+    );
+
+    // Nor does it take one from somebody who posts it anyway.
+    let number = "phone_number=%2B447700900000";
+    let refused = post(&app, "/account/phone", Some(session), number).await;
+    assert!(refused.location.contains("error="), "{}", refused.location);
+    let after = get(&app, "/account/phone", Some(session)).await;
+    assert!(after.body.contains("No phone number"), "{}", after.body);
 }
 
 #[tokio::test]

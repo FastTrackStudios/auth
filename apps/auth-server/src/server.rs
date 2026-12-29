@@ -326,9 +326,8 @@ where
 ///
 /// The seam a test needs: a sign-in code, a link and a phone code are
 /// only observable through what was sent, and the router otherwise
-/// builds its own senders from configuration — which in a test is log
-/// mode, where nothing is observable at all. `None` keeps the built-in
-/// behaviour for either one.
+/// builds its own senders from configuration, where a test sees nothing.
+/// `None` keeps the built-in behaviour: mail as configured, and no texts.
 pub fn app_router_with_senders<S>(
     config: &ServerConfig,
     auth: ArchitectAuth<S>,
@@ -415,6 +414,16 @@ where
         None
     });
 
+    let mut pages = auth_ui::UiState::new(auth.clone(), cookie.clone())
+        .issuer("FastTrackStudio")
+        .base_url(config.base_url.clone())
+        .siwe_domain(siwe_domain(config))
+        .mailer(mail_for_ui);
+    let log = config.dev_log_texts.then(auth_ui::mailer::log_only_sms);
+    if let Some(sms) = sms.or(log) {
+        pages = pages.sms(sms);
+    }
+
     // Ungated on purpose: this server IS the identity provider. Signing
     // up and signing in are anonymous by nature, and every other method
     // takes the session token as an argument and checks it itself, on
@@ -435,7 +444,7 @@ where
         // The sign-in and sign-up pages. A plugin of their own so an
         // embedder that already has a login screen can leave them out.
         .plugin(ui::router(
-            HttpState::new(auth.clone(), cookie.clone())
+            HttpState::new(auth, cookie)
                 .with_mailer(mail)
                 .with_social(social),
         ))
@@ -443,14 +452,7 @@ where
         // `auth-ui` rather than here because they are the same pages for
         // every deployment — a product wanting an org switcher should
         // mount them, not reimplement them.
-        .plugin(auth_ui::router(
-            auth_ui::UiState::new(auth, cookie)
-                .issuer("FastTrackStudio")
-                .base_url(config.base_url.clone())
-                .siwe_domain(siwe_domain(config))
-                .mailer(mail_for_ui)
-                .sms(sms.unwrap_or_else(auth_ui::mailer::log_only_sms)),
-        ))
+        .plugin(auth_ui::router(pages))
         .finish(move |app| app.layer(cors).layer(TraceLayer::new_for_http()))
 }
 

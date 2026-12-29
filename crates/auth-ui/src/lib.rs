@@ -98,9 +98,9 @@ pub struct UiState<S> {
     /// How a sign-in code or link reaches somebody. Logs them instead
     /// of sending, unless the host supplies a real sender.
     pub mailer: std::sync::Arc<dyn mailer::LoginMailer>,
-    /// How a code reaches a phone. Logs instead of sending, unless the
-    /// host supplies a real sender.
-    pub sms: std::sync::Arc<dyn mailer::SmsSender>,
+    /// How a code reaches a phone. `None`: this server sends no texts,
+    /// and the phone page says so instead of asking for a number.
+    pub sms: Option<std::sync::Arc<dyn mailer::SmsSender>>,
 }
 
 impl<S> UiState<S> {
@@ -112,7 +112,7 @@ impl<S> UiState<S> {
             home: "/".to_owned(),
             issuer: "architect-auth".to_owned(),
             mailer: mailer::log_only(),
-            sms: mailer::log_only_sms(),
+            sms: None,
             base_url: "http://localhost:8080".to_owned(),
             siwe_domain: "localhost".to_owned(),
         }
@@ -142,7 +142,7 @@ impl<S> UiState<S> {
     /// Supply a real sender for phone codes.
     #[must_use]
     pub fn sms(mut self, sms: std::sync::Arc<dyn mailer::SmsSender>) -> Self {
-        self.sms = sms;
+        self.sms = Some(sms);
         self
     }
 
