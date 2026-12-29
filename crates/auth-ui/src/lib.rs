@@ -202,6 +202,20 @@ where
             post(passkeys::complete_sign_in::<S>),
         )
         .with_state(state.clone());
+    // ── Operator ──────────────────────────────────
+    let operator = Router::new()
+        .route("/admin/users", get(admin::users::<S>))
+        .route("/admin/users/role", post(admin::set_role::<S>))
+        .route(
+            "/admin/users/second-factor-off",
+            post(admin::second_factor_off::<S>),
+        )
+        .route("/admin/users/ban", post(admin::ban::<S>))
+        .route("/admin/users/unban", post(admin::unban::<S>))
+        .route("/admin/users/delete", post(admin::delete::<S>))
+        .route("/admin/users/impersonate", post(admin::impersonate::<S>))
+        .route("/admin/stop-impersonating", post(admin::stop::<S>))
+        .with_state(state.clone());
     Router::new()
         // ── What the pages are drawn with ─────────────────────────
         .route("/auth/assets/{file}", get(assets::serve))
@@ -297,14 +311,6 @@ where
         .route("/orgs/{id}/links/revoke", post(orgs::revoke_link::<S>))
         .route("/account/agents/link", post(orgs::link_agent::<S>))
         .route("/account/agents/unlink", post(orgs::unlink_agent::<S>))
-        // ── Operator ──────────────────────────────────
-        .route("/admin/users", get(admin::users::<S>))
-        .route("/admin/users/role", post(admin::set_role::<S>))
-        .route("/admin/users/ban", post(admin::ban::<S>))
-        .route("/admin/users/unban", post(admin::unban::<S>))
-        .route("/admin/users/delete", post(admin::delete::<S>))
-        .route("/admin/users/impersonate", post(admin::impersonate::<S>))
-        .route("/admin/stop-impersonating", post(admin::stop::<S>))
         // ── Coming in ─────────────────────────────────────────────
         // Unauthenticated on purpose: somebody following one of these
         // has no session yet, and must be able to see what they are
@@ -314,5 +320,8 @@ where
         .route("/invite/{id}/reject", post(orgs::reject_invitation::<S>))
         .route("/join", get(orgs::join_page::<S>).post(orgs::join::<S>))
         .with_state(state)
-        .merge(own_pages::from_own_pages(ways_in, &base_url))
+        .merge(own_pages::from_own_pages(
+            ways_in.merge(operator),
+            &base_url,
+        ))
 }

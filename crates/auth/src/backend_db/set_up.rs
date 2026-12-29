@@ -22,7 +22,7 @@ use crate::backend_db::{
 };
 use crate::first_proof::{SetUpBefore, WaysIn};
 use crate::flows::anonymous::mark_permanent_metadata;
-use crate::flows::device_authorization::approved_by;
+use crate::flows::device_authorization::{Yes, approved_by};
 use crate::flows::email_password::{PASSWORD_PROVIDER_ID, is_banned, password_account};
 use crate::flows::phone_number::{
     update_phone_metadata, user_phone_number_verified, without_phone,
@@ -67,6 +67,10 @@ async fn account(txn: &DatabaseTransaction, user_id: Uuid) -> Result<Held<'_>, N
 
 /// See [`crate::AuthStorage::set_up`].
 pub(super) async fn set_up(txn: &DatabaseTransaction, by: By, what: SetUp) -> Result<(), NotSetUp> {
+    let said_in = match by {
+        By::Session(session) => Some(session),
+        By::Address { .. } | By::Operator(_) => None,
+    };
     let mut held = whose(txn, by).await?;
     what.allowed(&held.user())?;
     let refused = || NotSetUp::from(AuthFlowError::InvalidCredentials);
@@ -122,7 +126,10 @@ pub(super) async fn set_up(txn: &DatabaseTransaction, by: By, what: SetUp) -> Re
             }
             held.put_computer(device).await?;
         }
-        SetUp::DeviceCode(answer) => held.approve_device_code(answer).await?,
+        SetUp::DeviceCode(answer) => {
+            let session = said_in.ok_or_else(refused)?;
+            held.approve_device_code(session, answer).await?;
+        }
         SetUp::Person(person) => {
             let metadata = mark_permanent_metadata(&held.user().metadata_json)?;
             let password = password_account(held.id(), person.email.clone(), person.password_hash);
@@ -168,13 +175,8 @@ pub(super) async fn sign_in(
             (stands, AuthFlowError::SessionExpired)
         }
         Because::DeviceCode(answered) => {
-            let yes = AuthVerificationEntity::delete_many()
-                .filter(Verification::Identifier.eq(answered))
-                .filter(Verification::ValueHash.eq(approved_by(user.id)))
-                .filter(Verification::ExpiresAt.gt(Utc::now()))
-                .exec(txn)
-                .await?;
-            (yes.rows_affected > 0, AuthFlowError::InvalidCredentials)
+            let stands = take_yes(&held, answered).await?;
+            (stands, AuthFlowError::InvalidCredentials)
         }
         Because::Guest => {
             let new = user.email.is_none() && ways_in(txn, &user).await?.is_empty();
@@ -195,6 +197,24 @@ pub(super) async fn sign_in(
     Ok(session)
 }
 
+/// The account's yes to the device code `answered`, used up: whether there was
+/// one, and a session it was said in still stands.
+async fn take_yes(held: &Held<'_>, answered: &str) -> Result<bool, DbErr> {
+    let its = Condition::all()
+        .add(Verification::Identifier.eq(answered))
+        .add(Verification::ValueHash.starts_with(approved_by(held.id())))
+        .add(Verification::ExpiresAt.gt(Utc::now()));
+    let answers = AuthVerificationEntity::find().filter(its.clone());
+    let answers = answers.all(held.txn()).await?;
+    let mut stands = false;
+    for yes in answers.iter().filter_map(|it| Yes::read(&it.value_hash)) {
+        stands |= held.session(yes.session).await?.is_some();
+    }
+    let used = AuthVerificationEntity::delete_many().filter(its);
+    used.exec(held.txn()).await?;
+    Ok(stands)
+}
+
 /// See [`crate::AuthStorage::renew_session`].
 pub(super) async fn renew_session(
     txn: &DatabaseTransaction,
@@ -213,7 +233,7 @@ pub(super) async fn renew_session(
     }
     let new = held.add_session(new).await?;
     app_devices::renew_session(txn, old, &new).await?;
-    verification(again).insert(txn).await?;
+    verification(again)?.insert(txn).await?;
     Ok(Some(new))
 }
 

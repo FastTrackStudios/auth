@@ -9,11 +9,11 @@ pub mod admin {
     use super::email_password::{normalize_email, validate_metadata, validate_password_strength};
     use crate::storage::{Because, By, SetUp};
     use crate::{
-        AdminCreateUser, AdminHasPermission, AdminSetUserPassword, ArchitectAuth, AuthAuditEvent,
-        AuthStorage, AuthorizeAdmin, BanUser, HasPermissionResult, ImpersonateUser,
-        ListUserSessions, ListUsers, ListUsersResult, RemoveUser, RevokeUserSession,
-        RevokeUserSessions, SetUserRole, StopImpersonating, UnbanUser, commands::CurrentSession,
-        crypto::hash_password,
+        AdminCreateUser, AdminDisableTwoFactor, AdminHasPermission, AdminSetUserPassword,
+        ArchitectAuth, AuthAuditEvent, AuthStorage, AuthorizeAdmin, BanUser, HasPermissionResult,
+        ImpersonateUser, ListUserSessions, ListUsers, ListUsersResult, RemoveUser,
+        RevokeUserSession, RevokeUserSessions, SetUserRole, StopImpersonating, UnbanUser,
+        commands::CurrentSession, crypto::hash_password,
     };
 
     const ADMIN_ROLE: &str = "admin";
@@ -216,6 +216,27 @@ pub mod admin {
 
             self.put_password(user.id, password_hash).await?;
             self.record_admin_audit(admin.id, Some(input.user_id), "admin.set_user_password")
+                .await
+        }
+
+        /// Turn a person's second factor off, for one who has lost it: a new
+        /// password or address lets them in again only then. Whoever is signed
+        /// in stays so. An admin's own takes a code, as everybody's does.
+        // r[impl auth.admin.requires-role]
+        // r[impl auth.admin.disable-two-factor]
+        // r[impl auth.admin.audit]
+        pub async fn admin_disable_two_factor(
+            &self,
+            input: AdminDisableTwoFactor,
+        ) -> Result<(), AuthFlowError> {
+            let admin = self.require_admin(&input.session_token).await?;
+            if admin.id == input.user_id {
+                return Err(AuthFlowError::PermissionDenied);
+            }
+            self.storage
+                .set_up(By::Operator(input.user_id), SetUp::SecondFactorOff)
+                .await?;
+            self.record_admin_audit(admin.id, Some(input.user_id), "admin.disable_two_factor")
                 .await
         }
 
@@ -487,6 +508,10 @@ pub mod admin {
             Ok(HasPermissionResult { allowed })
         }
 
+        /// The admin whose own session this is. One who is signed in as
+        /// somebody else goes back to their own first, so that what they do
+        /// is recorded as theirs.
+        // r[impl auth.admin.own-session]
         pub(crate) async fn require_admin(
             &self,
             session_token: &str,
@@ -496,7 +521,8 @@ pub mod admin {
                     token: session_token.to_owned(),
                 })
                 .await?;
-            if session.user.role.as_deref() == Some(ADMIN_ROLE) {
+            let own = session.session.impersonated_by.is_none();
+            if own && session.user.role.as_deref() == Some(ADMIN_ROLE) {
                 Ok(session.user)
             } else {
                 Err(AuthFlowError::PermissionDenied)
@@ -523,6 +549,7 @@ pub mod admin {
 pub mod api_keys {
     use chrono::Utc;
 
+    use crate::flows::email_password::is_banned;
     use crate::storage::{ApiKeyChange, By, SetUp};
     use crate::{
         ApiKeyBundle, ArchitectAuth, AuthStorage, AuthenticateApiKey, AuthorizeApiKey,
@@ -738,12 +765,14 @@ pub mod api_keys {
             {
                 return Err(AuthFlowError::InvalidCredentials);
             }
-            let api_key = self.apply_api_key_rate_limit(api_key).await?;
-            let user = self
-                .storage
-                .find_user_by_id(api_key.user_id)
-                .await?
+            // While its person is banned, a key is no more than a password:
+            // it works again when the ban is over.
+            // r[impl auth.admin.ban-keys]
+            let user = self.storage.find_user_by_id(api_key.user_id).await?;
+            let user = user
+                .filter(|user| !is_banned(user))
                 .ok_or(AuthFlowError::InvalidCredentials)?;
+            let api_key = self.apply_api_key_rate_limit(api_key).await?;
             Ok(ApiKeyBundle {
                 api_key,
                 user,
@@ -2643,6 +2672,7 @@ pub mod email_password {
         use uuid::Uuid;
 
         use crate::first_proof::{SetUpBefore, WaysIn};
+        use crate::flows::device_authorization::Yes;
         use crate::storage::{Because, By, Earlier, PasswordReset, SetUp, WayUsed};
         use crate::{
             AcceptInvitation, AddTeamMember, AdditionalFieldSpec, AdditionalFieldType,
@@ -2816,7 +2846,12 @@ pub mod email_password {
                 }
             }
 
-            fn set_up(&mut self, user_id: Uuid, what: SetUp) -> Result<(), AuthFlowError> {
+            fn set_up(
+                &mut self,
+                user_id: Uuid,
+                said_in: Option<Uuid>,
+                what: SetUp,
+            ) -> Result<(), AuthFlowError> {
                 let refused = AuthFlowError::InvalidCredentials;
                 let now = Utc::now();
                 match what {
@@ -2957,10 +2992,11 @@ pub mod email_password {
                         self.devices.insert(saved.id, saved);
                     }
                     SetUp::DeviceCode(answer) => {
+                        let session = said_in.ok_or(refused)?;
                         let yes = AuthVerification {
                             id: Uuid::new_v4(),
                             identifier: answer.identifier,
-                            value_hash: crate::flows::device_authorization::approved_by(user_id),
+                            value_hash: Yes { user_id, session }.text(),
                             expires_at: answer.expires_at,
                             created_at: now,
                             updated_at: now,
@@ -3041,7 +3077,7 @@ pub mod email_password {
             fn withdraw_approvals(&mut self, user_id: Uuid) {
                 let approved = crate::flows::device_authorization::approved_by(user_id);
                 self.verifications
-                    .retain(|_, answer| answer.value_hash != approved);
+                    .retain(|_, answer| !answer.value_hash.starts_with(&approved));
             }
 
             fn end_sessions(&mut self, which: impl Fn(&AuthSession) -> bool) {
@@ -3428,6 +3464,10 @@ pub mod email_password {
 
             async fn set_up(&self, by: By, what: SetUp) -> Result<(), AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
+                let said_in = match by {
+                    By::Session(session) => Some(session),
+                    By::Address { .. } | By::Operator(_) => None,
+                };
                 let user_id = match by {
                     By::Session(id) => {
                         let session = inner.stands(id);
@@ -3443,7 +3483,7 @@ pub mod email_password {
                     By::Operator(user_id) => user_id,
                 };
                 what.allowed(inner.user(user_id)?)?;
-                inner.set_up(user_id, what)
+                inner.set_up(user_id, said_in, what)
             }
 
             async fn ways_in(&self, user_id: Uuid) -> Result<WaysIn, AuthFlowError> {
@@ -3627,14 +3667,18 @@ pub mod email_password {
                         }
                     }
                     Because::DeviceCode(answered) => {
-                        let yes = crate::flows::device_authorization::approved_by(user.id);
-                        let before = inner.verifications.len();
-                        inner.verifications.retain(|_, answer| {
-                            answer.identifier != answered || answer.value_hash != yes
-                        });
-                        if inner.verifications.len() == before {
+                        let its = |answer: &AuthVerification| {
+                            Yes::read(&answer.value_hash).filter(|yes| {
+                                answer.identifier == answered && yes.user_id == user.id
+                            })
+                        };
+                        let said: Vec<Yes> = inner.verifications.values().filter_map(its).collect();
+                        if !said.iter().any(|yes| inner.stands(yes.session).is_some()) {
                             return Err(refused);
                         }
+                        inner
+                            .verifications
+                            .retain(|_, answer| its(answer).is_none());
                     }
                 }
                 let session = inner.add_session(user.id, input);
@@ -4566,6 +4610,19 @@ pub mod email_password {
                             row.login_ends_at = new.expires_at;
                         }
                     }
+                    let was = Yes {
+                        user_id: old.user_id,
+                        session: from,
+                    };
+                    let is = Yes {
+                        session: new.id,
+                        ..was
+                    };
+                    for answer in inner.verifications.values_mut() {
+                        if answer.value_hash == was.text() {
+                            answer.value_hash = is.text();
+                        }
+                    }
                     inner.end_sessions(|session| session.id == from);
                     new
                 };
@@ -4987,19 +5044,22 @@ pub mod email_password {
                     .cloned())
             }
 
-            async fn update_two_factor_backup_codes(
+            async fn take_two_factor_backup_code(
                 &self,
-                user_id: Uuid,
-                backup_codes_hash: Option<String>,
-            ) -> Result<(), AuthFlowError> {
+                id: Uuid,
+                had: &str,
+                left: Option<String>,
+            ) -> Result<bool, AuthFlowError> {
                 let mut inner = self.inner.lock().expect("lock memory storage");
-                let two_factor = inner
-                    .two_factors
-                    .get_mut(&user_id)
-                    .ok_or(AuthFlowError::InvalidCredentials)?;
-                two_factor.backup_codes_hash = backup_codes_hash;
+                let its = |one: &&mut AuthTwoFactor| {
+                    one.id == id && one.backup_codes_hash.as_deref() == Some(had)
+                };
+                let Some(two_factor) = inner.two_factors.values_mut().find(its) else {
+                    return Ok(false);
+                };
+                two_factor.backup_codes_hash = left;
                 two_factor.updated_at = Utc::now();
-                Ok(())
+                Ok(true)
             }
 
             async fn increment_two_factor_attempts(
@@ -19858,9 +19918,13 @@ pub mod device_authorization {
                 return Err(AuthFlowError::InvalidCredentials);
             }
             let state = decode_device_value(&verification.value_hash)?;
+            let said = Yes {
+                user_id: session.user.id,
+                session: session.session.id,
+            };
             let yes = SetUp::DeviceCode(AuthVerificationCreate {
                 identifier: device_status_identifier(&state.device_hash),
-                value_hash: approved_by(session.user.id),
+                value_hash: said.text(),
                 expires_at: verification.expires_at,
             });
             self.storage
@@ -19920,19 +19984,16 @@ pub mod device_authorization {
             if status.value_hash == "denied" {
                 return Err(AuthFlowError::PermissionDenied);
             }
-            let Some(user_id) = status.value_hash.strip_prefix(APPROVED) else {
-                return Err(AuthFlowError::InvalidCredentials);
-            };
-            let user_id = user_id
-                .parse()
-                .map_err(|_| AuthFlowError::InvalidCredentials)?;
+            let yes = Yes::read(&status.value_hash).ok_or(AuthFlowError::InvalidCredentials)?;
             let user = self
                 .storage
-                .find_user_by_id(user_id)
+                .find_user_by_id(yes.user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
             // The yes is used up, by this poll only. One that is gone was used
-            // by another, or withdrawn with its person's sessions.
+            // by another, or withdrawn with its person's sessions; and it
+            // ends with the session it was said in.
+            // r[impl auth.device.approval-session]
             let because = Because::DeviceCode(status.identifier);
             let bundle = self
                 .issue_session(user, because, input.ip_address, input.user_agent)
@@ -20043,9 +20104,30 @@ pub mod device_authorization {
     /// What a yes begins with. [`SetUp::DeviceCode`] alone writes one.
     pub(crate) const APPROVED: &str = "approved:";
 
-    /// The answer "yes" of the person `user_id`.
+    /// What every yes of the person `user_id` begins with.
     pub(crate) fn approved_by(user_id: uuid::Uuid) -> String {
-        format!("{APPROVED}{user_id}")
+        format!("{APPROVED}{user_id}:")
+    }
+
+    /// The answer "yes" to a device, as good as the session it was said in.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Yes {
+        pub(crate) user_id: uuid::Uuid,
+        pub(crate) session: uuid::Uuid,
+    }
+
+    impl Yes {
+        pub(crate) fn text(self) -> String {
+            format!("{}{}", approved_by(self.user_id), self.session)
+        }
+
+        pub(crate) fn read(text: &str) -> Option<Self> {
+            let (user_id, session) = text.strip_prefix(APPROVED)?.split_once(':')?;
+            Some(Self {
+                user_id: user_id.parse().ok()?,
+                session: session.parse().ok()?,
+            })
+        }
     }
 
     fn device_status_identifier(device_hash: &str) -> String {
@@ -20256,6 +20338,14 @@ pub mod two_factor {
                     token: input.session_token,
                 })
                 .await?;
+            // One that is on is asked for at a sign-in and to turn it off.
+            // Here there is nothing to confirm.
+            // r[impl auth.twofactor.rate-limit]
+            if session.user.two_factor_enabled {
+                return Err(AuthFlowError::InvalidInput(
+                    "two-factor is on already".into(),
+                ));
+            }
             let factor = self
                 .verify_totp_for_user(session.user.id, &input.code)
                 .await?;
@@ -20376,29 +20466,38 @@ pub mod two_factor {
                 .find_two_factor_by_user_id(user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            let Some(backup_codes_hash) = two_factor.backup_codes_hash else {
-                return Err(AuthFlowError::InvalidCredentials);
-            };
             let code_hash = hash_token(&self.config.secret, code);
-            let mut remaining = Vec::new();
-            let mut matched = false;
-            for stored_hash in backup_codes_hash.lines().filter(|hash| !hash.is_empty()) {
-                if stored_hash == code_hash && !matched {
-                    matched = true;
-                } else {
-                    remaining.push(stored_hash.to_owned());
+            let mut codes = two_factor.backup_codes_hash;
+            // Another sign-in may take a code in between: then what's left is
+            // looked at again, and there are only so many to take.
+            while let Some(had) = codes {
+                let left = without(&had, &code_hash).ok_or(AuthFlowError::InvalidCredentials)?;
+                let taken = self
+                    .storage
+                    .take_two_factor_backup_code(two_factor.id, &had, left);
+                if taken.await? {
+                    return Ok(());
                 }
+                let now = self.storage.find_two_factor_by_user_id(user_id).await?;
+                codes = now
+                    .filter(|now| now.id == two_factor.id)
+                    .and_then(|now| now.backup_codes_hash);
             }
-            if !matched {
-                return Err(AuthFlowError::InvalidCredentials);
-            }
-            self.storage
-                .update_two_factor_backup_codes(
-                    user_id,
-                    (!remaining.is_empty()).then(|| remaining.join("\n")),
-                )
-                .await
+            Err(AuthFlowError::InvalidCredentials)
         }
+    }
+
+    /// The backup codes in `had`, a hash a line, without `code`; none: it
+    /// isn't among them.
+    #[allow(
+        clippy::option_option,
+        reason = "not there, and none left, are two answers"
+    )]
+    fn without(had: &str, code: &str) -> Option<Option<String>> {
+        let codes = || had.lines().filter(|hash| !hash.is_empty());
+        codes().find(|hash| *hash == code)?;
+        let left: Vec<&str> = codes().filter(|hash| *hash != code).collect();
+        Some((!left.is_empty()).then(|| left.join("\n")))
     }
 
     /// One backup code: lowercase alphanumerics, no separators.

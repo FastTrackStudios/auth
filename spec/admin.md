@@ -9,6 +9,10 @@ weight = 110
 r[auth.admin.requires-role]
 Admin commands MUST require a server-verified admin role or permission.
 
+r[auth.admin.own-session]
+Admin commands MUST be refused in a session that impersonates somebody, an
+admin too: whoever is behind it stops impersonating first.
+
 r[auth.admin.list-users]
 User listing MUST support pagination and MUST NOT expose password
 hashes, raw tokens, backup codes, or encrypted secret payloads.
@@ -21,8 +25,16 @@ r[auth.admin.set-user-password]
 Admin password setting MUST create or update the target user's credential
 account without storing the raw password.
 
+r[auth.admin.disable-two-factor]
+An admin MUST be able to turn off the second factor of another user, and MUST
+NOT turn off their own this way. It MUST change nothing else of the account.
+
 r[auth.admin.ban]
 Banning a user MUST prevent new sign-ins while the ban is active.
+
+r[auth.admin.ban-keys]
+The API keys of a banned user MUST be refused while the ban is active, and
+MUST work again when it is over.
 
 r[auth.admin.ban-expiry]
 A ban with an expiry MUST stop applying after `ban_expires`.

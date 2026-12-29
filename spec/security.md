@@ -26,6 +26,9 @@ A page that signs in or makes an account MUST refuse a post the browser says
 was sent from another site. A post that says nothing of where it comes from,
 as a program's does, MUST be answered as before.
 
+r[auth.security.admin-forms]
+The forms of the admin pages MUST refuse such a post in the same way.
+
 r[auth.security.audit]
 The production hardening audit MUST map identified threats to concrete
 controls and evidence.

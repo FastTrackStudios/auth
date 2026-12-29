@@ -978,11 +978,14 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
         user_id: uuid::Uuid,
     ) -> Result<Option<AuthTwoFactor>, AuthFlowError>;
 
-    async fn update_two_factor_backup_codes(
+    /// The backup codes of the second factor `id` are `left` now, if they
+    /// were `had`; false: they were changed in between, and nothing is done.
+    async fn take_two_factor_backup_code(
         &self,
-        user_id: uuid::Uuid,
-        backup_codes_hash: Option<String>,
-    ) -> Result<(), AuthFlowError>;
+        id: uuid::Uuid,
+        had: &str,
+        left: Option<String>,
+    ) -> Result<bool, AuthFlowError>;
 
     /// Count one failed second-factor attempt, discarding any older
     /// than `window_start`.
@@ -991,6 +994,8 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
     /// codes locked an account permanently, recoverable only by an
     /// operator editing the database by hand. A limit that never
     /// expires is a lockout, not a rate limit.
+    ///
+    /// However many come at once, each has a number of its own.
     async fn increment_two_factor_attempts(
         &self,
         user_id: uuid::Uuid,

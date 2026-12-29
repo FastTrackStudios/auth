@@ -45,7 +45,7 @@ factor, a recovery code, or an authorized admin recovery flow.
 
 r[auth.twofactor.rate-limit]
 Second-factor verification attempts SHOULD be rate-limited by user and
-challenge.
+challenge. A factor that is on MUST NOT be confirmed again.
 
 r[auth.twofactor.plugin-descriptor]
 The two-factor plugin MUST declare its Better Auth lineage, session

@@ -213,6 +213,7 @@ auth_command_catalog! {
     { plugin: "admin", operation: "adminCreateUser", method: "POST", path: "/auth/admin/create-user", command: "AdminCreateUser", response: "AuthUser", requires_session: true },
     { plugin: "admin", operation: "setUserRole", method: "POST", path: "/auth/admin/set-role", command: "SetUserRole", response: "AuthUser", requires_session: true },
     { plugin: "admin", operation: "adminSetUserPassword", method: "POST", path: "/auth/admin/set-user-password", command: "AdminSetUserPassword", response: "()", requires_session: true },
+    { plugin: "admin", operation: "adminDisableTwoFactor", method: "POST", path: "/auth/admin/disable-two-factor", command: "AdminDisableTwoFactor", response: "()", requires_session: true },
     { plugin: "admin", operation: "banUser", method: "POST", path: "/auth/admin/ban-user", command: "BanUser", response: "AuthUser", requires_session: true },
     { plugin: "admin", operation: "unbanUser", method: "POST", path: "/auth/admin/unban-user", command: "UnbanUser", response: "AuthUser", requires_session: true },
     { plugin: "admin", operation: "listUserSessions", method: "POST", path: "/auth/admin/list-user-sessions", command: "ListUserSessions", response: "Vec<AuthSession>", requires_session: true },
@@ -1800,8 +1801,8 @@ mod tests {
             serde_json::json!({
                 "openapi": "3.1.0",
                 "plugin_count": 33,
-                "path_count": 115,
-                "schema_count": 172,
+                "path_count": 116,
+                "schema_count": 173,
                 "selected_plugins": [
                     "email-password",
                     "custom-session",

@@ -1,4 +1,5 @@
-//! A form that signs somebody in is posted from this server's own pages.
+//! A form that signs somebody in, and an admin's, is posted from this
+//! server's own pages.
 //!
 //! The browser says where a post comes from: `Sec-Fetch-Site`, or `Origin`
 //! in one that doesn't know it yet. A program says neither, and is answered
@@ -18,6 +19,7 @@ use crate::page::document;
 /// `routes`, whose posts are taken from the pages of the server at
 /// `base_url` only.
 // r[impl auth.security.sign-in-forms]
+// r[impl auth.security.admin-forms]
 pub fn from_own_pages(routes: Router, base_url: &str) -> Router {
     routes.route_layer(from_fn_with_state(Arc::from(base_url), own_pages_only))
 }
@@ -58,13 +60,13 @@ fn host_of(url: &str) -> Option<&str> {
 
 fn refused() -> Response {
     let page = document(
-        "Sign in",
+        "Nothing was done",
         rsx! {
-            h1 { "Sign in from this page" }
+            h1 { "Nothing was done" }
             p { class: "sub",
-                "This form was sent from another website, so nothing was done with it."
+                "This form was sent from another website. Open the page here and send it again."
             }
-            p { class: "alt", a { href: "/login", "Go to sign in" } }
+            p { class: "alt", a { href: "/account", "Go to your account" } }
         },
     );
     (StatusCode::FORBIDDEN, page).into_response()
