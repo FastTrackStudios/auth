@@ -215,7 +215,7 @@ fn AskView(
         form { method: "post", action: "/login/remove", class: "stack",
             input { r#type: "hidden", name: "ticket", value: "{ticket}" }
             input { r#type: "hidden", name: "return_to", value: "{return_to}" }
-            button { r#type: "submit", class: "secondary", "Remove them and sign in" }
+            button { r#type: "submit", class: "secondary danger", "Remove them and sign in" }
         }
     }
 }

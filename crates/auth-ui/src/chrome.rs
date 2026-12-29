@@ -380,6 +380,7 @@ main select {
 main select:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 main form.stack select { width: 100%; margin-bottom: .9rem; padding: .7rem .8rem; font-size: 1rem; }
 main button.danger { color: var(--error); }
+main button.secondary.danger, main button.secondary.danger:hover { border-color: var(--error); }
 main button.link.danger:hover { color: var(--error); }
 .mono { font-family: var(--mono); font-size: .85rem; font-variant-numeric: tabular-nums; }
 main input.mono { font-size: .85rem; }

@@ -723,10 +723,21 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_txn_err)
     }
 
-    async fn renew_session(&self, from: Uuid, to: Uuid) -> Result<bool, AuthFlowError> {
+    async fn renew_session(
+        &self,
+        from: Uuid,
+        to: Uuid,
+        again: AuthVerificationCreate,
+    ) -> Result<bool, AuthFlowError> {
         self.db
             .transaction::<_, bool, sea_orm::DbErr>(|txn| {
-                Box::pin(async move { app_devices::renew_session(txn, from, to).await })
+                Box::pin(async move {
+                    let renewed = app_devices::renew_session(txn, from, to).await?;
+                    if renewed {
+                        verification(again).insert(txn).await?;
+                    }
+                    Ok(renewed)
+                })
             })
             .await
             .map_err(map_txn_err)

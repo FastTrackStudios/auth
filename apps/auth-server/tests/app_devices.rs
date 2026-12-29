@@ -1229,13 +1229,11 @@ async fn a_session_refreshed_twice_at_once_has_one_successor() {
         server.introduce(&login.access, &device).await;
         let refresh = || server.post("/auth/refresh", None, json!({"token": login.session}));
         let (one, other) = tokio::join!(refresh(), refresh());
-        let refreshed: Vec<_> = [&one, &other]
-            .into_iter()
-            .filter(|(status, _)| *status == StatusCode::OK)
-            .collect();
-        assert_eq!(refreshed.len(), 1, "{one:?} {other:?}");
-        let token = refreshed[0].1["token"].as_str().unwrap();
-        server.sign_out(token).await;
+        for (status, answer) in [&one, &other] {
+            assert_eq!(*status, StatusCode::OK, "{answer}");
+        }
+        assert_eq!(one.1["token"], other.1["token"]);
+        server.sign_out(one.1["token"].as_str().unwrap()).await;
         assert_eq!(server.list(&device).await.0, StatusCode::FORBIDDEN);
     }
 }

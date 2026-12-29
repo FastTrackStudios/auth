@@ -320,8 +320,15 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
 
     /// Deactivate the session `from`, which `to` takes the place of: its
     /// login's record and the app devices it introduced are `to`'s now. In
-    /// one step. `false`: `from` was over already, and so is `to` now.
-    async fn renew_session(&self, from: uuid::Uuid, to: uuid::Uuid) -> Result<bool, AuthFlowError>;
+    /// one step, which also writes `again`: what answers `from`'s token when it
+    /// is presented once more. `false`: `from` was over already, and so is `to`
+    /// now.
+    async fn renew_session(
+        &self,
+        from: uuid::Uuid,
+        to: uuid::Uuid,
+        again: AuthVerificationCreate,
+    ) -> Result<bool, AuthFlowError>;
 
     /// Record that a person logged in, and with which session.
     async fn record_login(&self, login: auth_proto::AuthLogin) -> Result<(), AuthFlowError>;

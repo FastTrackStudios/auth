@@ -47,7 +47,14 @@ impersonation, active organization).
 r[auth.sessions.refresh-rotation]
 `refresh_session` MUST rotate the token: the replacement session gets a
 new token, and the refreshed session MUST be deactivated so its token
-cannot be used again.
+cannot be used again, except as `auth.sessions.refresh-repeat` says.
+
+r[auth.sessions.refresh-repeat]
+A token that was refreshed, presented to `refresh_session` again within two
+minutes, MUST be answered with the same replacement session and token: two
+windows of one app refresh at the same moment, or an answer is lost and the
+app asks again. It MUST be refused once that replacement was ended, renewed or
+ran out, and MUST NOT make another session or be good for any other call.
 
 r[auth.sessions.refresh-invalid]
 `refresh_session` with an unknown, expired, or inactive token MUST fail

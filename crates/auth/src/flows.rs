@@ -1500,7 +1500,10 @@ pub mod email_password {
         VerifyEmail,
         commands::{CurrentSession, SignOut},
         config::CaptchaFlow,
-        crypto::{generate_token, hash_password, hash_token, verify_password},
+        crypto::{
+            decrypt_secret, encrypt_secret, generate_token, hash_password, hash_token,
+            verify_password,
+        },
         flows::{
             captcha::extract_captcha_token_from_metadata,
             last_login_method::record_last_login_method, username::normalize_optional_username,
@@ -1511,6 +1514,21 @@ pub mod email_password {
     const PASSWORD_RESET_TTL_SECONDS: i64 = 60 * 60;
     const EMAIL_VERIFICATION_TTL_SECONDS: i64 = 60 * 60 * 24;
     const EMAIL_VERIFICATION_RESEND_SECONDS: i64 = 60;
+
+    /// How long a refreshed token still answers the session that took its
+    /// place. Drive's agent waits 20 seconds for an answer and asks again
+    /// a minute after that.
+    const RENEWAL_REPEAT_SECONDS: i64 = 2 * 60;
+
+    fn renewal_identifier(secret: &str, token: &str) -> String {
+        format!("session-renewed:{}", hash_token(secret, token))
+    }
+
+    /// What the new session's token is sealed with for the holder of the old
+    /// one, which the store knows only as a hash: nobody else can open it.
+    fn renewal_key(secret: &str, token: &str) -> String {
+        hash_token(secret, &format!("session-successor:{token}"))
+    }
 
     impl<S> ArchitectAuth<S>
     where
@@ -1776,9 +1794,14 @@ pub mod email_password {
             &self,
             input: RefreshSession,
         ) -> Result<AuthSessionBundle, AuthFlowError> {
-            let bundle = self
-                .current_session(CurrentSession { token: input.token })
-                .await?;
+            let token = input.token;
+            let current = self.current_session(CurrentSession {
+                token: token.clone(),
+            });
+            let bundle = match current.await {
+                Err(AuthFlowError::SessionExpired) => return self.renewed_already(&token).await,
+                current => current?,
+            };
             // Issue the replacement before deactivating the old session
             // — a crash in between leaves an extra live session, never
             // a locked-out user.
@@ -1791,15 +1814,45 @@ pub mod email_password {
                     bundle.session.active_organization_id,
                 )
                 .await?;
-            // Ended, or refreshed by somebody else, while the new one was
-            // made: that one is over too.
-            let renewed = self
-                .storage
-                .renew_session(bundle.session.id, refreshed.session.id);
+            let sealed =
+                encrypt_secret(&renewal_key(&self.config.secret, &token), &refreshed.token);
+            let again = auth_proto::AuthVerificationCreate {
+                identifier: renewal_identifier(&self.config.secret, &token),
+                value_hash: sealed.map_err(|err| AuthFlowError::Internal(err.to_string()))?,
+                expires_at: crate::expiry::expires_in(RENEWAL_REPEAT_SECONDS),
+            };
+            let renewed =
+                self.storage
+                    .renew_session(bundle.session.id, refreshed.session.id, again);
             if !renewed.await? {
-                return Err(AuthFlowError::SessionExpired);
+                // Ended while the new one was made, which is over too; or
+                // renewed by somebody else at the same moment.
+                return self.renewed_already(&token).await;
             }
             Ok(refreshed)
+        }
+
+        /// The session that took the place of `token`'s, for whoever asks for
+        /// it once more: two windows at one moment, or an app whose answer was
+        /// lost on the way. For [`RENEWAL_REPEAT_SECONDS`], and only while
+        /// that session itself goes on.
+        // r[impl auth.sessions.refresh-repeat]
+        async fn renewed_already(&self, token: &str) -> Result<AuthSessionBundle, AuthFlowError> {
+            let secret = &self.config.secret;
+            let renewed = self
+                .storage
+                .find_latest_verification_by_identifier(&renewal_identifier(secret, token))
+                .await?
+                .filter(|renewed| renewed.expires_at > Utc::now())
+                .ok_or(AuthFlowError::SessionExpired)?;
+            let token = decrypt_secret(&renewal_key(secret, token), &renewed.value_hash)
+                .map_err(|_| AuthFlowError::SessionExpired)?;
+            let bundle = self.current_session(CurrentSession { token }).await?;
+            // As for a new session (`issue_session`).
+            if bundle.session.impersonated_by.is_none() && is_banned(&bundle.user) {
+                return Err(AuthFlowError::PermissionDenied);
+            }
+            Ok(bundle)
         }
 
         // r[impl auth.sessions.list]
@@ -4463,15 +4516,16 @@ pub mod email_password {
                 Ok(())
             }
 
-            async fn renew_session(&self, from: Uuid, to: Uuid) -> Result<bool, AuthFlowError> {
-                let mut inner = self.inner.lock().expect("lock memory storage");
-                let Some(new) = inner.successor(from, to) else {
-                    return Ok(false);
-                };
-                if let Some(login) = inner.logins.get(&from).cloned() {
-                    let login = auth_proto::AuthLogin {
-                        session_id: to,
-                        ..login
+            async fn renew_session(
+                &self,
+                from: Uuid,
+                to: Uuid,
+                again: AuthVerificationCreate,
+            ) -> Result<bool, AuthFlowError> {
+                {
+                    let mut inner = self.inner.lock().expect("lock memory storage");
+                    let Some(new) = inner.successor(from, to) else {
+                        return Ok(false);
                     };
                     if let Some(login) = inner.logins.get(&from).cloned() {
                         let login = auth_proto::AuthLogin {
@@ -4488,7 +4542,7 @@ pub mod email_password {
                     }
                     inner.end_sessions(|session| session.id == from);
                 }
-                inner.end_sessions(|session| session.id == from);
+                self.create_verification(again).await?;
                 Ok(true)
             }
 
