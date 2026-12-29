@@ -32,6 +32,12 @@ r[auth.org.remove-last-owner]
 Removing or demoting the last owner of an organization MUST be rejected
 unless the organization is being deleted.
 
+r[auth.org.owner-by-owner]
+Only an owner MUST be able to give the `owner` role, by setting it, by an
+invitation or by an invite link, and only an owner to change or remove an
+owner. The same holds for a role of the organization's own that grants
+`organization:delete`.
+
 r[auth.org.linked-agent]
 An account MAY link another account as its agent with a cap of `admin`
 or `member`. Listing the agent's organizations MUST include every

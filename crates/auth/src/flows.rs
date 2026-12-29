@@ -2408,10 +2408,10 @@ pub mod email_password {
             SetActiveDeviceSession, SetActiveOrganization, SetMemberRole, SetUserRole,
             SignInAnonymous, SignInEmailPassword, SignInOAuthAccount, SignInUsername, SignOut,
             SmsProvider, StartTwoFactorSetup, StopImpersonating, UnbanUser, UnlinkOAuthAccount,
-            UpdateApiKey, UpdateOrganization, UpdatePhoneNumber, UpdateTeam, UpdateUsername,
-            VerifyApiKey, VerifyCaptcha, VerifyDeviceCode, VerifyEmail, VerifyEmailOtp, VerifyJwt,
-            VerifyMagicLink, VerifyOAuthState, VerifyOneTimeToken, VerifyPhoneNumberOtp,
-            VerifySiweMessage, VerifyTwoFactor,
+            UpdateApiKey, UpdateOrganization, UpdateOrganizationRole, UpdatePhoneNumber,
+            UpdateTeam, UpdateUsername, VerifyApiKey, VerifyCaptcha, VerifyDeviceCode, VerifyEmail,
+            VerifyEmailOtp, VerifyJwt, VerifyMagicLink, VerifyOAuthState, VerifyOneTimeToken,
+            VerifyPhoneNumberOtp, VerifySiweMessage, VerifyTwoFactor,
         };
 
         #[derive(Clone, Default)]
@@ -11569,6 +11569,114 @@ pub mod email_password {
             assert!(matches!(denied, Err(AuthFlowError::PermissionDenied)));
         }
 
+        // r[verify auth.org.owner-by-owner]
+        #[tokio::test]
+        async fn only_an_owner_gives_or_takes_the_owner_role() {
+            let auth = auth();
+            let (owner, org) = owned_org(&auth).await;
+            let org = org.organization.id;
+            let admin = user(&auth, "admin@example.com").await;
+            let member = user(&auth, "member@example.com").await;
+            for (person, role) in [(&admin, "admin"), (&member, "member")] {
+                let input = AuthMemberCreate {
+                    organization_id: org,
+                    user_id: person.user.id,
+                    role: role.into(),
+                };
+                auth.storage.create_member(input).await.expect("join");
+            }
+            let set = |by: &str, who: Uuid, role: &str| {
+                auth.set_member_role(SetMemberRole {
+                    session_token: by.to_owned(),
+                    organization_id: org,
+                    user_id: who,
+                    role: role.to_owned(),
+                })
+            };
+            let invite = |by: &str, role: &str| {
+                auth.create_invitation(CreateInvitation {
+                    session_token: by.to_owned(),
+                    organization_id: org,
+                    email: "invitee@example.com".into(),
+                    role: role.to_owned(),
+                    expires_at: Utc::now() + chrono::Duration::days(7),
+                })
+            };
+            let link = |by: &str, role: &str| {
+                auth.create_invite_link(CreateInviteLink {
+                    session_token: by.to_owned(),
+                    organization_id: org,
+                    role: role.to_owned(),
+                    label: None,
+                    expires_at: None,
+                    max_uses: None,
+                })
+            };
+            let own_role = |by: &str, role: &str, permissions: &str| {
+                auth.create_organization_role(CreateOrganizationRole {
+                    session_token: by.to_owned(),
+                    organization_id: org,
+                    role: role.to_owned(),
+                    permissions_json: permissions.to_owned(),
+                })
+            };
+            let remove = |by: &str, who: Uuid| {
+                auth.remove_member(RemoveMember {
+                    session_token: by.to_owned(),
+                    organization_id: org,
+                    user_id: who,
+                })
+            };
+            let closes = r#"{"organization":["delete"]}"#;
+            own_role(&owner.token, "closer", closes)
+                .await
+                .expect("an owner makes a role that may delete");
+            own_role(&admin.token, "helper", r#"{"team":["create"]}"#)
+                .await
+                .expect("an admin makes a lesser one");
+
+            let no = Some(AuthFlowError::PermissionDenied);
+            for role in ["owner", "member,owner", " owner ", "closer"] {
+                for who in [admin.user.id, member.user.id] {
+                    assert_eq!(set(&admin.token, who, role).await.err(), no, "{role}");
+                }
+                assert_eq!(invite(&admin.token, role).await.err(), no, "{role}");
+                assert_eq!(link(&admin.token, role).await.err(), no, "{role}");
+            }
+            assert_eq!(own_role(&admin.token, "mine", closes).await.err(), no);
+            let widened = auth.update_organization_role(UpdateOrganizationRole {
+                session_token: admin.token.clone(),
+                organization_id: org,
+                role: "helper".into(),
+                permissions_json: closes.into(),
+            });
+            assert_eq!(widened.await.err(), no);
+
+            // What an admin does stays an admin's.
+            for role in ["admin", "member", "helper"] {
+                set(&admin.token, member.user.id, role).await.expect(role);
+                invite(&admin.token, role).await.expect(role);
+                link(&admin.token, role).await.expect(role);
+            }
+            // An owner gives it, and an admin takes it from nobody, though
+            // there is another owner left.
+            invite(&owner.token, "owner").await.expect("invite");
+            link(&owner.token, "owner").await.expect("link");
+            set(&owner.token, member.user.id, "owner")
+                .await
+                .expect("a second owner");
+            for role in ["member", "admin"] {
+                assert_eq!(set(&admin.token, member.user.id, role).await.err(), no);
+            }
+            assert_eq!(remove(&admin.token, member.user.id).await.err(), no);
+            set(&owner.token, member.user.id, "member")
+                .await
+                .expect("an owner takes it");
+            remove(&admin.token, member.user.id)
+                .await
+                .expect("an admin removes a member");
+        }
+
         // r[verify auth.org.invite-status]
         #[tokio::test]
         async fn an_invitation_moves_out_of_pending_exactly_once() {
@@ -16697,23 +16805,27 @@ pub mod organizations {
         }
 
         // r[impl auth.org.remove-last-owner]
+        // r[impl auth.org.owner-by-owner]
         pub async fn set_member_role(
             &self,
             input: SetMemberRole,
         ) -> Result<AuthMember, AuthFlowError> {
-            self.authorize_member_action(
-                &input.session_token,
-                input.organization_id,
-                "member",
-                "update",
-            )
-            .await?;
+            let caller = self
+                .authorize_member_action(
+                    &input.session_token,
+                    input.organization_id,
+                    "member",
+                    "update",
+                )
+                .await?;
             let member = self
                 .storage
                 .find_member(input.organization_id, input.user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            if member.role == "owner" && input.role != "owner" {
+            self.require_may_give(&caller, &member.role).await?;
+            self.require_may_give(&caller, &input.role).await?;
+            if is_owner(&member.role) && !is_owner(&input.role) {
                 reject_if_last_owner(&self.storage, input.organization_id).await?;
             }
             self.storage
@@ -16910,14 +17022,16 @@ pub mod organizations {
             // removes people from inside an app signed in by redirect
             // (studio#698). Still `member:delete`, whichever it is.
             let caller = self.organization_caller(&input.session_token).await?;
-            self.authorize_user_action(caller.id, input.organization_id, "member", "delete")
+            let caller = self
+                .authorize_user_action(caller.id, input.organization_id, "member", "delete")
                 .await?;
             let member = self
                 .storage
                 .find_member(input.organization_id, input.user_id)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            if member.role == "owner" {
+            self.require_may_give(&caller, &member.role).await?;
+            if is_owner(&member.role) {
                 reject_if_last_owner(&self.storage, input.organization_id).await?;
             }
             self.storage
@@ -16941,7 +17055,7 @@ pub mod organizations {
             let member = self
                 .require_member(&input.session_token, input.organization_id)
                 .await?;
-            if member.role == "owner" {
+            if is_owner(&member.role) {
                 reject_if_last_owner(&self.storage, input.organization_id).await?;
             }
             self.storage
@@ -17111,8 +17225,10 @@ pub mod organizations {
             // A session, or a first-party app's access token (studio#698);
             // still `invitation:create`.
             let caller = self.organization_caller(&input.session_token).await?;
-            self.authorize_user_action(caller.id, input.organization_id, "invitation", "create")
+            let member = self
+                .authorize_user_action(caller.id, input.organization_id, "invitation", "create")
                 .await?;
+            self.require_may_give(&member, &input.role).await?;
             let canonical_email = normalize_email(&input.email)?;
             let token = generate_token().map_err(|err| AuthFlowError::Internal(err.to_string()))?;
             let invitation = self
@@ -17282,8 +17398,10 @@ pub mod organizations {
             // it is the same act with the address left blank.
             // A session, or a first-party app's access token (studio#698).
             let caller = self.organization_caller(&input.session_token).await?;
-            self.authorize_user_action(caller.id, input.organization_id, "invitation", "create")
+            let member = self
+                .authorize_user_action(caller.id, input.organization_id, "invitation", "create")
                 .await?;
+            self.require_may_give(&member, &input.role).await?;
             if input.max_uses.is_some_and(|max| max < 1) {
                 return Err(AuthFlowError::InvalidInput(
                     "max_uses must be at least 1".into(),
@@ -17432,13 +17550,17 @@ pub mod organizations {
             input: CreateOrganizationRole,
         ) -> Result<AuthOrganizationRole, AuthFlowError> {
             validate_permissions_json(&input.permissions_json)?;
-            self.authorize_member_action(
-                &input.session_token,
-                input.organization_id,
-                "ac",
-                "create",
-            )
-            .await?;
+            let caller = self
+                .authorize_member_action(
+                    &input.session_token,
+                    input.organization_id,
+                    "ac",
+                    "create",
+                )
+                .await?;
+            if is_owners_power(&input.permissions_json)? && !is_owner(&caller.role) {
+                return Err(AuthFlowError::PermissionDenied);
+            }
             self.storage
                 .create_organization_role(AuthOrganizationRoleCreate {
                     organization_id: input.organization_id,
@@ -17454,13 +17576,17 @@ pub mod organizations {
             input: UpdateOrganizationRole,
         ) -> Result<AuthOrganizationRole, AuthFlowError> {
             validate_permissions_json(&input.permissions_json)?;
-            self.authorize_member_action(
-                &input.session_token,
-                input.organization_id,
-                "ac",
-                "update",
-            )
-            .await?;
+            let caller = self
+                .authorize_member_action(
+                    &input.session_token,
+                    input.organization_id,
+                    "ac",
+                    "update",
+                )
+                .await?;
+            if is_owners_power(&input.permissions_json)? && !is_owner(&caller.role) {
+                return Err(AuthFlowError::PermissionDenied);
+            }
             self.storage
                 .update_organization_role(
                     input.organization_id,
@@ -17892,12 +18018,8 @@ pub mod organizations {
             action: &str,
         ) -> Result<AuthMember, AuthFlowError> {
             let member = self.member_of(user_id, organization_id).await?;
-            for role in member
-                .role
-                .split(',')
-                .map(str::trim)
-                .filter(|role| !role.is_empty())
-            {
+            let held = member.role.clone();
+            for role in roles(&held) {
                 if default_role_grants(role, resource, action)
                     || self
                         .dynamic_role_grants(organization_id, role, resource, action)
@@ -17907,6 +18029,33 @@ pub mod organizations {
                 }
             }
             Err(AuthFlowError::PermissionDenied)
+        }
+
+        /// `caller` may give somebody `role`, or take it from them: an
+        /// owner's is an owner's to give, by its name or by a role of the
+        /// organization's own that may do what only an owner may.
+        async fn require_may_give(
+            &self,
+            caller: &AuthMember,
+            role: &str,
+        ) -> Result<(), AuthFlowError> {
+            if is_owner(&caller.role) {
+                return Ok(());
+            }
+            let own_roles = self
+                .storage
+                .list_organization_roles(caller.organization_id)
+                .await?;
+            for own in own_roles {
+                if roles(role).any(|one| one == own.role) && is_owners_power(&own.permissions_json)?
+                {
+                    return Err(AuthFlowError::PermissionDenied);
+                }
+            }
+            if is_owner(role) {
+                return Err(AuthFlowError::PermissionDenied);
+            }
+            Ok(())
         }
 
         async fn dynamic_role_grants(
@@ -18049,6 +18198,22 @@ pub mod organizations {
         }
     }
 
+    /// The roles in a membership's `role`, which may name several.
+    fn roles(role: &str) -> impl Iterator<Item = &str> {
+        role.split(',')
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+    }
+
+    fn is_owner(role: &str) -> bool {
+        roles(role).any(|role| role == "owner")
+    }
+
+    /// Whether permissions reach what an owner may and an admin may not.
+    fn is_owners_power(permissions_json: &str) -> Result<bool, AuthFlowError> {
+        permissions_json_grants(permissions_json, "organization", "delete")
+    }
+
     fn default_role_grants(role: &str, resource: &str, action: &str) -> bool {
         match role {
             "owner" => matches!(
@@ -18096,7 +18261,7 @@ pub mod organizations {
             .list_members_by_organization(organization_id)
             .await?
             .into_iter()
-            .filter(|member| member.role == "owner")
+            .filter(|member| is_owner(&member.role))
             .count();
         if owner_count <= 1 {
             Err(AuthFlowError::InvalidInput(
