@@ -23,6 +23,13 @@ pub(crate) const ROLES: [(&str, &str); 3] = [
     ("member", "Member — read access"),
 ];
 
+/// Those of [`ROLES`] that somebody here may give: `owner` is an owner's.
+fn roles_to_give(is_owner: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    ROLES
+        .into_iter()
+        .filter(move |(role, _)| is_owner || *role != "owner")
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct OrgRow {
     pub id: Uuid,
@@ -275,11 +282,11 @@ pub fn OrgView(
                                     span { class: "handle mono", "{member.email}" }
                                 }
                                 td {
-                                    if can_invite {
+                                    if can_invite && (is_owner || member.role != "owner") {
                                         form { method: "post", action: "/orgs/{id}/members/role", class: "inline",
                                             input { r#type: "hidden", name: "user_id", value: "{member.user_id}" }
                                             select { name: "role", "aria-label": "Role for {member.name}",
-                                                for (value, label) in ROLES {
+                                                for (value, label) in roles_to_give(is_owner) {
                                                     option { value: "{value}", selected: member.role == value, "{label}" }
                                                 }
                                             }
@@ -290,7 +297,7 @@ pub fn OrgView(
                                     }
                                 }
                                 td {
-                                    if can_invite {
+                                    if can_invite && (is_owner || member.role != "owner") {
                                         form { method: "post", action: "/orgs/{id}/members/remove", class: "inline",
                                             input { r#type: "hidden", name: "user_id", value: "{member.user_id}" }
                                             button { r#type: "submit", class: "link", "Remove" }
@@ -359,7 +366,7 @@ pub fn OrgView(
                     input { id: "invite-email", name: "email", r#type: "email", required: true }
                     label { r#for: "invite-role", "Role" }
                     select { id: "invite-role", name: "role",
-                        for (value, label) in ROLES {
+                        for (value, label) in roles_to_give(is_owner) {
                             option { value: "{value}", selected: value == "member", "{label}" }
                         }
                     }
@@ -452,7 +459,7 @@ pub fn OrgView(
 
                     label { r#for: "link-role", "Role for everyone who joins" }
                     select { id: "link-role", name: "role",
-                        for (value, label) in ROLES {
+                        for (value, label) in roles_to_give(is_owner) {
                             option { value: "{value}", selected: value == "member", "{label}" }
                         }
                     }
