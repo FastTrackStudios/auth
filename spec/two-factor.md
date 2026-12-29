@@ -15,11 +15,16 @@ TOTP secrets MUST be encrypted before storage.
 
 r[auth.twofactor.confirm-before-enabled]
 Two-factor authentication MUST NOT be marked enabled until the user
-successfully proves possession of the newly generated factor.
+successfully proves possession of the newly generated factor. Until then its
+codes and backup codes MUST NOT complete a sign-in.
 
 r[auth.twofactor.signin-required]
 Users with two-factor enabled MUST complete a second-factor challenge
 before a normal active session is issued.
+
+r[auth.twofactor.ended-session]
+A second factor MUST complete only a sign-in that waits for it. It MUST NOT
+make a session active that was signed out, revoked or replaced.
 
 r[auth.twofactor.backup-codes-hash]
 Backup codes MUST be stored only as hashes.

@@ -21,6 +21,11 @@ Sending a code MUST be limited by the network that asks for it first, and a
 limit reached on passwords MUST NOT keep an account from signing in by a code
 or resetting its password.
 
+r[auth.security.sign-in-forms]
+A page that signs in or makes an account MUST refuse a post the browser says
+was sent from another site. A post that says nothing of where it comes from,
+as a program's does, MUST be answered as before.
+
 r[auth.security.audit]
 The production hardening audit MUST map identified threats to concrete
 controls and evidence.

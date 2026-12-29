@@ -64,9 +64,12 @@ pub fn router<S>(state: HttpState<S>) -> Router
 where
     S: AuthStorage + Clone + Send + Sync + 'static,
 {
-    Router::new()
+    let base_url = state.auth.config.base_url.clone();
+    let sign_in = Router::new()
         .route("/login", get(login_page::<S>).post(login_submit::<S>))
         .route("/sign-up", get(sign_up_page::<S>).post(sign_up_submit::<S>))
+        .with_state(state.clone());
+    Router::new()
         // Password reset. These did not exist at all before there was a
         // mailer: the engine could mint a reset token and the server had
         // nowhere to send it, so a forgotten password meant an operator
@@ -92,6 +95,7 @@ where
         .route("/account", get(account_page::<S>))
         .route("/account/unlink", axum::routing::post(account_unlink::<S>))
         .with_state(state)
+        .merge(auth_ui::own_pages::from_own_pages(sign_in, &base_url))
 }
 
 // ── Account page ─────────────────────────────────────────────────────
@@ -205,6 +209,7 @@ fn describe_social_error(code: &str) -> &'static str {
         }
         "already_linked" => "That account is already linked to a different user.",
         "session" => "Your session ended before the link finished. Sign in and try again.",
+        "ended" => "That sign-in has ended. Sign in again.",
         "last_credential" => {
             "That is your only way to sign in. Set a password or link another provider before unlinking it."
         }

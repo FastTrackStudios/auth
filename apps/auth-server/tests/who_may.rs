@@ -21,9 +21,10 @@ use architect_auth::proto::service::{EmailHistoryRequest, MigrateUserEmailReques
 use architect_auth::proto::{AuthFlowError, AuthService};
 use architect_auth::transport::vox::AuthVoxService;
 use architect_auth::{
-    AuthenticateApiKey, ClaimInvitation, CreateInvitation, CreateOrganization, CurrentSession,
-    LinkOAuthAccount, ListAccounts, ListAgents, ListMyInvitations, ListOrganizations, NewApiKey,
-    RequestEmailVerification, RequestPasswordReset, SendPhoneNumberOtp, UpdatePhoneNumber,
+    AuthenticateApiKey, BeginTwoFactorEnrollment, ClaimInvitation, CreateInvitation,
+    CreateOrganization, CurrentSession, LinkOAuthAccount, ListAccounts, ListAgents,
+    ListMyInvitations, ListOrganizations, NewApiKey, RefreshSession, RequestEmailVerification,
+    RequestPasswordReset, RevokeOtherSessions, SendPhoneNumberOtp, SignOut, UpdatePhoneNumber,
     VerifyPhoneNumberOtp,
 };
 use auth_server::config::SocialProviderConfig;
@@ -871,4 +872,223 @@ async fn a_text_signs_nobody_in_to_an_account_that_only_says_it_has_the_number()
         user_agent: None,
     });
     assert_ne!(signed_in.await.unwrap().user.id, their_id);
+}
+
+impl Server {
+    async fn stands(&self, session: &str) -> bool {
+        let token = session.to_owned();
+        let bundle = self.auth.current_session(CurrentSession { token }).await;
+        bundle.is_ok()
+    }
+
+    /// A second factor begun with `session`: its key and its backup codes.
+    async fn begin_second_factor(&self, session: &str) -> (String, Vec<String>) {
+        self.confirm(session, &format!("password={PASSWORD}")).await;
+        let begun = self
+            .auth
+            .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
+                session_token: session.to_owned(),
+                account_label: "me".into(),
+                issuer: "FastTrackStudio".into(),
+            });
+        let begun = begun.await.unwrap();
+        (begun.secret, begun.backup_codes)
+    }
+
+    /// And turned on, with a code from the app.
+    async fn turn_second_factor_on(&self, session: &str) -> Vec<String> {
+        let (secret, codes) = self.begin_second_factor(session).await;
+        let secret = totp_rs::Secret::Encoded(secret).to_bytes().unwrap();
+        let app = totp_rs::TOTP::new(
+            totp_rs::Algorithm::SHA1,
+            6,
+            1,
+            30,
+            secret,
+            None,
+            "me".into(),
+        );
+        let code = app.unwrap().generate_current().unwrap();
+        let page = self
+            .post(
+                "/account/two-factor/confirm",
+                session,
+                &format!("code={code}"),
+            )
+            .await;
+        assert!(page.location.contains("ok="), "{}", page.location);
+        codes
+    }
+
+    async fn second_factor(&self, session: &str, code: &str) -> Page {
+        self.post(
+            "/login/two-factor",
+            session,
+            &format!("code={code}&return_to=%2Forgs"),
+        )
+        .await
+    }
+
+    async fn log_in(&self, email: &str) -> Page {
+        let body = format!("email={email}&password={PASSWORD}&return_to=%2Forgs");
+        self.post("/login", "", &body).await
+    }
+}
+
+// r[verify auth.twofactor.confirm-before-enabled]
+#[tokio::test]
+async fn a_second_factor_that_was_never_turned_on_completes_nothing() {
+    let server = server().await;
+    let (person, _) = server.sign_up("person@example.test").await;
+    let (_, codes) = server.begin_second_factor(&person).await;
+    let token = person.clone();
+    server.auth.sign_out(SignOut { token }).await.unwrap();
+
+    let page = server.second_factor(&person, &codes[0]).await;
+    assert_eq!(page.location, "/login?return_to=%2Forgs&error=ended");
+    assert!(!server.stands(&person).await);
+
+    // Nor does it answer for a session that is on, which stays on.
+    let on = server.log_in("person@example.test").await;
+    assert_eq!(on.location, "/orgs");
+    let page = server.second_factor(&on.session, &codes[1]).await;
+    assert!(page.location.starts_with("/login/two-factor?"));
+    assert!(server.stands(&on.session).await);
+}
+
+// r[verify auth.twofactor.ended-session]
+#[tokio::test]
+async fn a_second_factor_completes_a_sign_in_that_waits_and_no_ended_one() {
+    let server = server().await;
+    let me = "person@example.test";
+    let (first, _) = server.sign_up(me).await;
+    let mut codes = server.turn_second_factor_on(&first).await.into_iter();
+    let mut code = || codes.next().unwrap();
+
+    // One that waits, with a backup code.
+    let waits = server.log_in(me).await;
+    assert_eq!(waits.location, "/login/two-factor?return_to=/orgs");
+    assert!(!server.stands(&waits.session).await);
+    let page = server.second_factor(&waits.session, &code()).await;
+    assert_eq!(page.location, "/orgs");
+    assert!(server.stands(&waits.session).await);
+
+    // Signed out, given up while it waited, replaced, ended from another.
+    let signed_out = first;
+    let token = signed_out.clone();
+    server.auth.sign_out(SignOut { token }).await.unwrap();
+    let given_up = server.log_in(me).await.session;
+    let token = given_up.clone();
+    server.auth.sign_out(SignOut { token }).await.unwrap();
+    let replaced = waits.session;
+    let token = replaced.clone();
+    let renewed = server.auth.refresh_session(RefreshSession { token }).await;
+    let renewed = renewed.unwrap().token;
+    let revoked = server.log_in(me).await.session;
+    server.second_factor(&revoked, &code()).await;
+    let still_waits = server.log_in(me).await.session;
+    let session_token = renewed.clone();
+    let others = RevokeOtherSessions { session_token };
+    server.auth.revoke_other_sessions(others).await.unwrap();
+
+    for ended in [signed_out, given_up, replaced, revoked, still_waits] {
+        let page = server.second_factor(&ended, &code()).await;
+        assert_eq!(page.location, "/login?return_to=%2Forgs&error=ended");
+        assert!(!server.stands(&ended).await);
+    }
+    assert!(server.stands(&renewed).await);
+}
+
+// r[verify auth.twofactor.ended-session]
+#[tokio::test]
+async fn a_sign_out_beside_the_second_factor_wins() {
+    let server = server().await;
+    let me = "person@example.test";
+    let (first, _) = server.sign_up(me).await;
+    for code in server.turn_second_factor_on(&first).await {
+        let token = server.log_in(me).await.session;
+        let ended = SignOut {
+            token: token.clone(),
+        };
+        let (_, ended) = tokio::join!(
+            server.second_factor(&token, &code),
+            server.auth.sign_out(ended)
+        );
+        ended.unwrap();
+        assert!(!server.stands(&token).await);
+    }
+}
+
+// r[verify auth.security.sign-in-forms]
+#[tokio::test]
+async fn a_form_sent_from_another_site_signs_nobody_in() {
+    let server = server().await;
+    let me = "person@example.test";
+    let (_, _) = server.sign_up(me).await;
+    let login = format!("email={me}&password={PASSWORD}&return_to=%2Forgs");
+    let new = |n: usize| format!("email=new{n}@example.test&password={PASSWORD}");
+    let sent = async |path: &str, from: &[(&str, &str)], body: &str| {
+        let request = from
+            .iter()
+            .fold(Request::post(path), |request, (name, value)| {
+                request.header(*name, *value)
+            });
+        server.page(request, "", body).await
+    };
+
+    let elsewhere: [&[(&str, &str)]; 4] = [
+        &[
+            ("sec-fetch-site", "cross-site"),
+            ("origin", "https://elsewhere.example"),
+        ],
+        &[
+            ("sec-fetch-site", "same-site"),
+            ("origin", "http://localhost:9"),
+        ],
+        &[("origin", "https://elsewhere.example")],
+        &[("origin", "null")],
+    ];
+    for (n, from) in elsewhere.into_iter().enumerate() {
+        for (path, body) in [
+            ("/login", login.as_str()),
+            ("/sign-up", &new(n)),
+            ("/login/guest", ""),
+            ("/login/code", "email=person@example.test"),
+            (
+                "/login/code/verify",
+                "email=person@example.test&code=ABCDEF",
+            ),
+            ("/login/link", "email=person@example.test"),
+            ("/login/two-factor", "code=1"),
+        ] {
+            let page = sent(path, from, body).await;
+            assert_eq!(page.status, StatusCode::FORBIDDEN, "{path} {from:?}");
+            assert!(page.session.is_empty(), "{path} {from:?}");
+        }
+    }
+    assert!(server.mail.0.lock().unwrap().is_empty());
+
+    let ours: [&[(&str, &str)]; 5] = [
+        &[],
+        &[
+            ("sec-fetch-site", "same-origin"),
+            ("origin", "http://localhost:8080"),
+        ],
+        &[("sec-fetch-site", "same-origin"), ("origin", "null")],
+        &[("origin", "http://localhost:8080")],
+        &[("host", "auth.test:1"), ("origin", "http://auth.test:1")],
+    ];
+    for (n, from) in ours.into_iter().enumerate() {
+        let page = sent("/login", from, &login).await;
+        assert_eq!(page.location, "/orgs", "{from:?}");
+        assert!(server.stands(&page.session).await);
+        let page = sent("/sign-up", from, &new(n)).await;
+        assert!(server.stands(&page.session).await, "{from:?}");
+        let page = sent("/login/guest", from, "").await;
+        assert!(server.stands(&page.session).await, "{from:?}");
+    }
+
+    // The way here from another site is a link, and that shows the form.
+    let link = Request::get("/login?return_to=%2Forgs").header("sec-fetch-site", "cross-site");
+    assert_eq!(server.page(link, "", "").await.status, StatusCode::OK);
 }

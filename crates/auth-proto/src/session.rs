@@ -20,5 +20,14 @@ pub struct AuthSession {
     pub updated_at: DateTime<Utc>,
 }
 
+impl AuthSession {
+    /// Whether this is a sign-in that waits for its second factor: off, and
+    /// as it was made. One that was ended is off as well, but was changed.
+    #[must_use]
+    pub fn awaits_second_factor(&self) -> bool {
+        !self.active && self.updated_at == self.created_at
+    }
+}
+
 #[cfg(feature = "server")]
 pub use __auth_session_storage::{ActiveModel, Column, Entity, Model, Relation};

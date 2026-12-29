@@ -3140,17 +3140,18 @@ pub mod email_password {
                 &self,
                 token_hash: &str,
             ) -> Result<(), AuthFlowError> {
-                if let Some(session) = self
-                    .inner
-                    .lock()
-                    .expect("lock memory storage")
-                    .sessions_by_token_hash
-                    .get_mut(token_hash)
-                {
+                let mut inner = self.inner.lock().expect("lock memory storage");
+                let session = inner.sessions_by_token_hash.get_mut(token_hash);
+                let session = session.ok_or(AuthFlowError::SessionExpired)?;
+                if session.awaits_second_factor() {
                     session.active = true;
                     session.updated_at = Utc::now();
                 }
-                Ok(())
+                if session.active {
+                    Ok(())
+                } else {
+                    Err(AuthFlowError::SessionExpired)
+                }
             }
 
             async fn deactivate_other_sessions_by_user_id(
@@ -11271,6 +11272,68 @@ pub mod email_password {
             .expect("build totp")
             .generate_current()
             .expect("generate code")
+        }
+
+        // r[verify auth.twofactor.ended-session]
+        #[tokio::test]
+        async fn a_second_factor_does_not_bring_an_ended_session_back() {
+            let auth = auth();
+            let person = user(&auth, "ada@example.com").await;
+            confirm(&auth, &person.token).await;
+            let enrollment = auth
+                .begin_two_factor_enrollment(BeginTwoFactorEnrollment {
+                    session_token: person.token.clone(),
+                    account_label: "ada@example.com".into(),
+                    issuer: "FastTrackStudio".into(),
+                })
+                .await
+                .expect("begin enrollment");
+            auth.confirm_two_factor(ConfirmTwoFactor {
+                session_token: person.token.clone(),
+                code: totp_code(&enrollment.secret),
+            })
+            .await
+            .expect("confirm");
+            let sign_in = || async {
+                let input = SignInEmailPassword {
+                    email: "ada@example.com".into(),
+                    password: "correct horse battery staple".into(),
+                    ip_address: None,
+                    user_agent: None,
+                };
+                auth.sign_in_email_password(input).await.expect("sign in")
+            };
+            let mut codes = enrollment.backup_codes.into_iter();
+            let mut verify = |token: &str| {
+                auth.verify_two_factor(VerifyTwoFactor {
+                    session_token: token.to_owned(),
+                    code: codes.next().expect("a code"),
+                })
+            };
+            let sign_out = |token: &str| {
+                auth.sign_out(SignOut {
+                    token: token.to_owned(),
+                })
+            };
+
+            // One that was on, and one given up while it was owed.
+            sign_out(&person.token).await.expect("sign out");
+            let given_up = sign_in().await;
+            sign_out(&given_up.token).await.expect("sign out");
+            for token in [&person.token, &given_up.token] {
+                let refused = verify(token).await;
+                assert!(matches!(refused, Err(AuthFlowError::SessionExpired)));
+                let current = auth.current_session(CurrentSession {
+                    token: token.clone(),
+                });
+                assert!(current.await.is_err());
+            }
+
+            // One that is owed still comes on, and may be asked again.
+            let owed = sign_in().await;
+            for _ in 0..2 {
+                verify(&owed.token).await.expect("the second factor");
+            }
         }
 
         // r[verify auth.twofactor.rate-limit]
@@ -19661,6 +19724,8 @@ pub mod two_factor {
         // r[impl auth.twofactor.signin-required]
         // r[impl auth.twofactor.backup-codes-single-use]
         // r[impl auth.twofactor.rate-limit]
+        // r[impl auth.twofactor.ended-session]
+        // r[impl auth.twofactor.confirm-before-enabled]
         pub async fn verify_two_factor(&self, input: VerifyTwoFactor) -> Result<(), AuthFlowError> {
             let token_hash = hash_token(&self.config.secret, &input.session_token);
             let session = self
@@ -19668,8 +19733,19 @@ pub mod two_factor {
                 .find_session_by_token_hash(&token_hash)
                 .await?
                 .ok_or(AuthFlowError::InvalidCredentials)?;
-            if session.expires_at <= chrono::Utc::now() {
+            // One that is off and doesn't wait for a code has been ended.
+            let stands = session.active || session.awaits_second_factor();
+            if !stands || session.expires_at <= chrono::Utc::now() {
                 return Err(AuthFlowError::SessionExpired);
+            }
+            // A factor whose set-up wasn't finished answers for nobody.
+            let user = self.storage.find_user_by_id(session.user_id).await?;
+            if !user.is_some_and(|user| user.two_factor_enabled) {
+                return Err(if session.active {
+                    AuthFlowError::InvalidCredentials
+                } else {
+                    AuthFlowError::SessionExpired
+                });
             }
             self.verify_second_factor_for_user(session.user_id, &input.code)
                 .await?;
