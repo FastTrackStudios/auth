@@ -285,6 +285,27 @@ main button.link:hover { color: var(--fg); background: none; }
 @media (prefers-reduced-motion: no-preference) {
   a.button, button, input { transition: background-color .15s ease, border-color .15s ease; }
 }
+/* The frame follows the system's light or dark; what is on it does too.
+   The sign-in card is dark either way. */
+@media (prefers-color-scheme: light) {
+  :root:not(:has(body.auth-card)) {
+    color-scheme: light;
+    --void: #ffffff;
+    --bg: #ffffff;
+    --deck: #ffffff;
+    --surface: #ffffff;
+    --raised: #f5f5f7;
+    --line: #e4e4ea;
+    --line-strong: #c9c9d2;
+    --fg: #16161c;
+    --muted: #5c5c68;
+    --subtle: #6d6d79;
+    --error: #b3261e;
+    --ok: #146c37;
+  }
+  body:not(.auth-card) main button:not(.link):hover { background: #33333d; }
+  body:not(.auth-card) main a:hover { color: #000000; }
+}
 /* ══ Settings ══════════════════════════════════════════════════════
    The chassis — rail, frame and working surface — is the design
    system's now (see `settings.rs`). What is left below is the module
