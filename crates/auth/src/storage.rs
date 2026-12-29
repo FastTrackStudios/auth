@@ -218,6 +218,9 @@ pub trait AuthStorage: Clone + Send + Sync + 'static {
 
     async fn deactivate_session_by_id(&self, session_id: uuid::Uuid) -> Result<(), AuthFlowError>;
 
+    /// Turn on a sign-in that waits for its second factor
+    /// ([`AuthSession::awaits_second_factor`]). One that was ended stays so:
+    /// `SessionExpired`.
     async fn activate_session_by_token_hash(&self, token_hash: &str) -> Result<(), AuthFlowError>;
 
     async fn deactivate_sessions_by_user_id(

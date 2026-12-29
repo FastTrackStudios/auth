@@ -20,6 +20,7 @@
 //! The QR is drawn as inline SVG rather than fetched, so the page still
 //! works with images blocked and prints correctly.
 
+use architect_auth::proto::AuthFlowError;
 use architect_auth::{
     AuthStorage, BeginTwoFactorEnrollment, ConfirmTwoFactor, CurrentSession, DisableTwoFactor,
     VerifyTwoFactor,
@@ -259,6 +260,11 @@ where
         .await
     {
         Ok(()) => Redirect::to(&return_to).into_response(),
+        // No code brings that one back.
+        Err(AuthFlowError::SessionExpired) => {
+            let back = architect_auth::percent::encode_component(&return_to);
+            Redirect::to(&format!("/login?return_to={back}&error=ended")).into_response()
+        }
         Err(error) => {
             let encoded = architect_auth::percent::encode_component(&message(&error));
             let back = architect_auth::percent::encode_component(&return_to);

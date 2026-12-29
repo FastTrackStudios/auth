@@ -51,6 +51,7 @@ pub mod login;
 pub mod mailer;
 pub mod multi_session;
 pub mod orgs;
+pub mod own_pages;
 pub mod page;
 pub mod passkey_script;
 pub mod passkeys;
@@ -169,6 +170,35 @@ pub fn router<S>(state: UiState<S>) -> Router
 where
     S: AuthStorage + Clone + Send + Sync + 'static,
 {
+    let base_url = state.auth.config.base_url.clone();
+    // ── Ways in that are not a password ───────────────────────────
+    let ways_in = Router::new()
+        .route("/login/guest", post(guest::start::<S>))
+        .route(
+            "/login/code",
+            get(login::code_page::<S>).post(login::send_code::<S>),
+        )
+        .route("/login/code/verify", post(login::verify_code::<S>))
+        .route(
+            "/login/link",
+            get(login::link_page::<S>).post(login::send_link::<S>),
+        )
+        .route("/login/magic", get(login::magic_callback::<S>))
+        // The step between a password and a session. Not under
+        // `/account`, because at this moment there is no usable session
+        // for an account page to render from.
+        .route(
+            "/login/two-factor",
+            get(two_factor::challenge::<S>).post(two_factor::verify::<S>),
+        )
+        .route("/login/wallet/begin", post(wallet::begin::<S>))
+        .route("/login/wallet/complete", post(wallet::complete::<S>))
+        .route("/login/passkey/begin", post(passkeys::begin_sign_in::<S>))
+        .route(
+            "/login/passkey/complete",
+            post(passkeys::complete_sign_in::<S>),
+        )
+        .with_state(state.clone());
     Router::new()
         // ── What the pages are drawn with ─────────────────────────
         .route("/auth/assets/{file}", get(assets::serve))
@@ -179,7 +209,6 @@ where
         )
         .route("/account/sign-out", post(profile::sign_out::<S>))
         .route("/oauth2/consent", post(consent::decide::<S>))
-        .route("/login/guest", post(guest::start::<S>))
         .route("/account/upgrade", post(guest::upgrade::<S>))
         .route(
             "/account/phone",
@@ -201,17 +230,6 @@ where
         )
         .route("/auth/device/approve", post(device::approve::<S>))
         .route("/auth/device/deny", post(device::deny::<S>))
-        // ── Ways in that are not a password ───────────────────────
-        .route(
-            "/login/code",
-            get(login::code_page::<S>).post(login::send_code::<S>),
-        )
-        .route("/login/code/verify", post(login::verify_code::<S>))
-        .route(
-            "/login/link",
-            get(login::link_page::<S>).post(login::send_link::<S>),
-        )
-        .route("/login/magic", get(login::magic_callback::<S>))
         .route(
             "/account/confirm",
             get(confirm::page::<S>).post(confirm::confirm::<S>),
@@ -231,13 +249,6 @@ where
             "/account/two-factor/disable",
             post(two_factor::disable::<S>),
         )
-        // The step between a password and a session. Not under
-        // `/account`, because at this moment there is no usable session
-        // for an account page to render from.
-        .route(
-            "/login/two-factor",
-            get(two_factor::challenge::<S>).post(two_factor::verify::<S>),
-        )
         .route(
             "/account/api-keys",
             get(api_keys::page::<S>).post(api_keys::create::<S>),
@@ -254,13 +265,6 @@ where
             post(passkeys::complete_registration::<S>),
         )
         .route("/account/passkeys/delete", post(passkeys::delete::<S>))
-        .route("/login/wallet/begin", post(wallet::begin::<S>))
-        .route("/login/wallet/complete", post(wallet::complete::<S>))
-        .route("/login/passkey/begin", post(passkeys::begin_sign_in::<S>))
-        .route(
-            "/login/passkey/complete",
-            post(passkeys::complete_sign_in::<S>),
-        )
         .route("/account/sessions", get(sessions::page::<S>))
         .route("/account/sessions/revoke", post(sessions::revoke::<S>))
         .route(
@@ -307,4 +311,5 @@ where
         .route("/invite/{id}/reject", post(orgs::reject_invitation::<S>))
         .route("/join", get(orgs::join_page::<S>).post(orgs::join::<S>))
         .with_state(state)
+        .merge(own_pages::from_own_pages(ways_in, &base_url))
 }

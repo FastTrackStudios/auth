@@ -100,3 +100,27 @@ test.describe("ways in", () => {
     await expect(page.getByRole("button", { name: /send a new link/i })).toBeVisible();
   });
 });
+
+test.describe("the sign-in form", () => {
+  test("sent from another site it signs nobody in", async ({ page, baseURL }) => {
+    // This server by its number is another site than by its name.
+    const other = baseURL!.replace("localhost", "127.0.0.1");
+    const send = async (from: string) => {
+      await page.goto(`${from}/login`);
+      await page.locator('form[action="/login"]').evaluate((form, to) => {
+        (form as HTMLFormElement).action = `${to}/login`;
+      }, baseURL);
+      await page.getByLabel(/email/i).fill(PEOPLE.ada);
+      await page.getByLabel(/password/i).fill(PASSWORD);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    };
+
+    await send(other);
+    await expect(page.getByRole("heading", { name: "Sign in from this page" })).toBeVisible();
+    await page.goto("/account");
+    await expect(page).toHaveURL(/\/login/);
+
+    await send(baseURL!);
+    await expect(page).toHaveURL(/\/account/);
+  });
+});

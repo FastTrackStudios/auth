@@ -658,20 +658,23 @@ impl AuthStorage for AuthSeaOrmStorage {
     }
 
     async fn activate_session_by_token_hash(&self, token_hash: &str) -> Result<(), AuthFlowError> {
-        let session = AuthSessionEntity::find()
+        // In the statement itself, so that one ended meanwhile stays ended.
+        let now = Utc::now();
+        AuthSessionEntity::update_many()
+            .col_expr(AuthSessionColumn::Active, Expr::value(true))
+            .col_expr(AuthSessionColumn::UpdatedAt, Expr::value(now))
             .filter(AuthSessionColumn::TokenHash.eq(token_hash))
-            .one(&self.db)
+            .filter(AuthSessionColumn::Active.eq(false))
+            .filter(Expr::col(AuthSessionColumn::UpdatedAt).equals(AuthSessionColumn::CreatedAt))
+            .filter(AuthSessionColumn::ExpiresAt.gt(now))
+            .exec(&self.db)
             .await
-            .map_err(map_db_err)?
-            .ok_or(AuthFlowError::InvalidCredentials)?;
-        let mut active: AuthSessionActiveModel = session.into();
-        active.active = Set(true);
-        active.updated_at = Set(Utc::now());
-        active
-            .update(&self.db)
-            .await
-            .map(|_| ())
-            .map_err(map_db_err)
+            .map_err(map_db_err)?;
+        // Asked twice at once, the second finds it on.
+        match self.find_session_by_token_hash(token_hash).await? {
+            Some(session) if session.active => Ok(()),
+            _ => Err(AuthFlowError::SessionExpired),
+        }
     }
 
     async fn deactivate_sessions_by_user_id(&self, user_id: Uuid) -> Result<(), AuthFlowError> {
