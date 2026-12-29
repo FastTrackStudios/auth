@@ -457,8 +457,9 @@ where
     } else {
         notice(
             "That link did not work",
-            "It may have already been used, or expired. Sign in and ask for another.",
-            "/",
+            "It was used already, is too old, or went to an address the account no \
+             longer has. Sign in, and have a code sent to you on your profile page.",
+            "/account/profile",
         )
     }
 }

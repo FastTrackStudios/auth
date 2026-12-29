@@ -325,6 +325,7 @@ main button.link:hover { color: var(--fg); background: none; }
 .panel form.stack { max-width: 26rem; }
 .panel form.stack input:last-of-type { margin-bottom: 1.1rem; }
 .panel form.stack button { width: auto; min-width: 11rem; }
+.panel form + form.stack { margin-top: 1.5rem; }
 
 /* ── Tables ──────────────────────────────────────────── */
 main table.grid {

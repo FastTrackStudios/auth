@@ -40,9 +40,16 @@ test("an account with a password changes its address by way of the confirm page"
 
   await expect(page).toHaveURL(/\/account\/profile/);
   await changeAddress(page, `moved-${email}`);
-  await expect(page.getByRole("status")).toContainText(/check the new address/i);
+  await expect(page.getByRole("status")).toContainText(/confirm it below/i);
   await page.reload();
-  await expect(sheet(page)).toContainText(`moved-${email}`);
+  await expect(sheet(page)).toContainText(`moved-${email} — not verified yet`);
+
+  await page.getByRole("button", { name: "Send a code" }).click();
+  await expect(page.getByRole("status")).toContainText(/on its way/i);
+  await page.getByLabel("Code", { exact: true }).fill(await mailedCode(`moved-${email}`));
+  await page.getByRole("button", { name: "Confirm address" }).click();
+  await expect(page.getByRole("status")).toContainText(/address is confirmed/i);
+  await expect(sheet(page)).toContainText(`moved-${email} — verified`);
 });
 
 test("an account without a password does it with a mailed code", async ({ page }) => {
@@ -65,7 +72,7 @@ test("an account without a password does it with a mailed code", async ({ page }
   await page.getByRole("button", { name: "Continue" }).click();
   await expect(page).toHaveURL(/\/account\/profile/);
   await changeAddress(page, `moved-${email}`);
-  await expect(page.getByRole("status")).toContainText(/check the new address/i);
+  await expect(page.getByRole("status")).toContainText(/confirm it below/i);
   await page.reload();
   await expect(sheet(page)).toContainText(`moved-${email}`);
 });

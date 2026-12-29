@@ -20,7 +20,10 @@ use architect_auth::db::{AuthSeaOrmStorage, Migrator};
 use architect_auth::proto::service::{EmailHistoryRequest, MigrateUserEmailRequest};
 use architect_auth::proto::{AuthFlowError, AuthService};
 use architect_auth::transport::vox::AuthVoxService;
-use architect_auth::{AuthenticateApiKey, CurrentSession, NewApiKey, RequestPasswordReset};
+use architect_auth::{
+    AuthenticateApiKey, CreateOrganization, CurrentSession, LinkOAuthAccount, ListAccounts,
+    ListAgents, ListOrganizations, NewApiKey, RequestEmailVerification, RequestPasswordReset,
+};
 use auth_server::config::SocialProviderConfig;
 use auth_server::oauth::SocialState;
 use auth_server::social::HttpProviderClient;
@@ -529,4 +532,167 @@ async fn a_reset_leaves_api_keys_and_says_so_when_there_are_any() {
         .auth
         .create_api_key_local_trusted(uuid::Uuid::new_v4(), NewApiKey::default());
     assert_eq!(nobody.await.err(), Some(AuthFlowError::InvalidCredentials));
+}
+
+impl Server {
+    /// An account in daily use, made with a password and never proven: three
+    /// linked accounts, an agent, eight organizations.
+    async fn lived_in(&self, email: &str) -> String {
+        let (session, _) = self.sign_up(email).await;
+        self.confirm(&session, &format!("password={PASSWORD}"))
+            .await;
+        for provider in ["github", "google", "tone3000"] {
+            let link = self.auth.link_oauth_account(LinkOAuthAccount {
+                session_token: session.clone(),
+                provider_id: provider.into(),
+                account_id: format!("{provider} of {email}"),
+                access_token_ciphertext: None,
+                refresh_token_ciphertext: None,
+                id_token_ciphertext: None,
+                scope: None,
+            });
+            link.await.unwrap();
+        }
+        for n in 0..8 {
+            let organization = self.auth.create_organization(CreateOrganization {
+                session_token: session.clone(),
+                name: format!("Band {n}"),
+                slug: format!("band-{n}"),
+                logo: None,
+                metadata_json: None,
+            });
+            organization.await.unwrap();
+        }
+        self.sign_up("agent@example.test").await;
+        let agent = "agent_email=agent%40example.test&max_role=member";
+        self.post("/account/agents/link", &session, agent).await;
+        session
+    }
+
+    /// How many ways to sign in, agents and organizations the account has.
+    async fn has(&self, session: &str) -> [usize; 3] {
+        let session_token = session.to_owned();
+        let accounts = self.auth.list_accounts(ListAccounts {
+            session_token: session_token.clone(),
+        });
+        let agents = self.auth.list_agents(ListAgents {
+            session_token: session_token.clone(),
+        });
+        let organizations = self
+            .auth
+            .list_organizations(ListOrganizations { session_token });
+        [
+            accounts.await.unwrap().len(),
+            agents.await.unwrap().len(),
+            organizations.await.unwrap().len(),
+        ]
+    }
+
+    async fn proven(&self, session: &str) -> bool {
+        let token = session.to_owned();
+        let bundle = self.auth.current_session(CurrentSession { token }).await;
+        bundle.unwrap().user.email_verified
+    }
+
+    async fn sign_in(&self, email: &str) -> String {
+        let input = json!({"input": {"email": email, "password": PASSWORD}});
+        let (status, answer) = self.json("/auth/sign-in/email", None, input).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["token"].as_str().unwrap().to_owned()
+    }
+}
+
+// r[verify auth.verify.by-code]
+#[tokio::test]
+async fn a_code_on_the_profile_page_proves_the_address_and_everything_stays() {
+    let server = server().await;
+    let session = server.lived_in("me@example.test").await;
+    assert_eq!(server.has(&session).await, [4, 1, 8]);
+    let elsewhere = server.sign_in("me@example.test").await;
+
+    let sent = server.post("/account/email/code", &session, "").await;
+    assert!(sent.location.contains("ok="), "{}", sent.location);
+    let (other, _) = server.sign_up("other@example.test").await;
+    let code = format!("code={}", server.mailed("me@example.test"));
+    for (whose, session, code) in [
+        ("another person's session", &other, code.as_str()),
+        ("a wrong code", &session, "code=ZZZZZZ"),
+    ] {
+        let page = server.post("/account/email/confirm", session, code).await;
+        assert!(page.location.contains("error="), "{whose}");
+    }
+    assert!(!server.proven(&other).await && !server.proven(&session).await);
+
+    // As a person types it.
+    let typed = code.to_lowercase();
+    let page = server
+        .post("/account/email/confirm", &session, &typed)
+        .await;
+    assert!(page.location.contains("ok="), "{}", page.location);
+    assert!(server.proven(&session).await);
+    // Every session, way in, agent and organization is as it was.
+    assert_eq!(server.has(&elsewhere).await, [4, 1, 8]);
+    assert_eq!(
+        server.has(&server.sign_in("me@example.test").await).await,
+        [4, 1, 8]
+    );
+}
+
+// r[verify auth.verify.address]
+#[tokio::test]
+async fn a_link_confirms_the_address_it_was_mailed_to_and_no_other() {
+    let server = server().await;
+    let (session, user_id) = server.sign_up("first@example.test").await;
+    let link = async || {
+        let asked = RequestEmailVerification { user_id };
+        let link = server.auth.request_email_verification(asked).await;
+        let token = link.unwrap().token;
+        format!("/verify-email?user_id={user_id}&token={token}")
+    };
+    let open = async |link: &str| server.page(Request::get(link), &session, "").await;
+    let move_to = async |email: &str| {
+        server
+            .confirm(&session, &format!("password={PASSWORD}"))
+            .await;
+        let input = json!({"input": {"session_token": session, "new_email": email}});
+        let (status, why) = server.json("/auth/change-email", None, input).await;
+        assert_eq!(status, StatusCode::OK, "{why}");
+    };
+
+    let first = link().await;
+    move_to("second@example.test").await;
+    open(&first).await;
+    assert!(
+        !server.proven(&session).await,
+        "a link to the address before"
+    );
+    // And not when the account is back at that address.
+    move_to("first@example.test").await;
+    open(&first).await;
+    assert!(
+        !server.proven(&session).await,
+        "a link from before two changes"
+    );
+
+    // One mailed before links named their address.
+    let old = architect_auth::crypto::hash_token(ServerConfig::local().secret.as_str(), "old");
+    let kept = server
+        .auth
+        .request_email_verification(RequestEmailVerification { user_id });
+    kept.await.unwrap();
+    server
+        .sql(&format!(
+            "update auth_verifications set value_hash = '{old}' \
+             where identifier = 'email-verification:{user_id}'"
+        ))
+        .await;
+    open(&format!("/verify-email?user_id={user_id}&token=old")).await;
+    assert!(!server.proven(&session).await, "a link of an older server");
+
+    server
+        .sql("delete from auth_verifications where identifier like 'email-verification:%'")
+        .await;
+    let last = link().await;
+    open(&last).await;
+    assert!(server.proven(&session).await, "its own link");
 }

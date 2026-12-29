@@ -7,6 +7,7 @@
 //! requires the current one, and getting that wrong must not silently
 //! discard the display name typed in a different form on the same page.
 
+use architect_auth::proto::AuthFlowError;
 use architect_auth::{
     AuthStorage, ChangeEmail, ChangePassword, CurrentSession, UpdateProfile, UpdateUsername,
 };
@@ -43,6 +44,11 @@ pub struct ProfileForm {
 #[derive(Debug, serde::Deserialize)]
 pub struct EmailForm {
     pub new_email: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CodeForm {
+    pub code: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -153,15 +159,45 @@ where
         })
         .await
     {
-        // Deliberately not "your address is now X": depending on
-        // configuration the change waits on the new address being
-        // verified, and claiming it took effect when it has not is how
-        // somebody locks themselves out of their own account.
         Ok(_) => flash_to(
             PATH,
-            &Flash::Ok("Check the new address for a confirmation link.".into()),
+            &Flash::Ok("Address changed. Confirm it below, with a code we mail you.".into()),
         ),
         Err(error) => crate::confirm::refused(PATH, &error),
+    }
+}
+
+/// `POST /account/email/code`: mail a code to the address it is about.
+pub async fn send_code<S>(State(state): State<UiState<S>>, headers: HeaderMap) -> Response
+where
+    S: AuthStorage,
+{
+    let Some(session) = current(&state, &headers).await else {
+        return sign_in_first(PATH);
+    };
+    let flash = match session.user.email {
+        Some(email) => crate::confirm::mail_code(&state, email).await,
+        None => Flash::Error("This account has no address yet.".into()),
+    };
+    flash_to(PATH, &flash)
+}
+
+/// `POST /account/email/confirm`: the code that was mailed.
+pub async fn confirm_email<S>(
+    State(state): State<UiState<S>>,
+    headers: HeaderMap,
+    Form(form): Form<CodeForm>,
+) -> Response
+where
+    S: AuthStorage,
+{
+    let Some(token) = token_of(&headers, &state.cookie) else {
+        return sign_in_first(PATH);
+    };
+    match state.auth.confirm_address(&token, &form.code).await {
+        Ok(()) => flash_to(PATH, &Flash::Ok("Your address is confirmed.".into())),
+        Err(AuthFlowError::SessionExpired) => sign_in_first(PATH),
+        Err(error) => flash_to(PATH, &crate::confirm::not_right(&error)),
     }
 }
 
@@ -335,7 +371,17 @@ fn ProfileView(
                 if email_verified {
                     "{email} — verified."
                 } else {
-                    "{email} — not verified yet."
+                    "{email} — not verified yet. Confirm it with a code we mail you."
+                }
+            }
+            if !email_verified && !email.is_empty() {
+                form { method: "post", action: "/account/email/code", class: "stack",
+                    button { r#type: "submit", "Send a code" }
+                }
+                form { method: "post", action: "/account/email/confirm", class: "stack",
+                    label { r#for: "code", "Code" }
+                    input { id: "code", name: "code", required: true, autocomplete: "one-time-code", autocapitalize: "characters", spellcheck: "false" }
+                    button { r#type: "submit", "Confirm address" }
                 }
             }
             form { method: "post", action: "/account/email", class: "stack",
