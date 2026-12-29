@@ -22,13 +22,14 @@ use architect_auth::proto::service::{EmailHistoryRequest, MigrateUserEmailReques
 use architect_auth::proto::{AuthFlowError, AuthService};
 use architect_auth::transport::vox::AuthVoxService;
 use architect_auth::{
-    AuthStorage as _, AuthenticateApiKey, BeginTwoFactorEnrollment, ChangePassword,
-    ClaimInvitation, CompletePasswordReset, CreateApiKey, CreateDeviceAuthorization,
-    CreateInvitation, CreateOrganization, CurrentSession, DisableTwoFactor, LinkOAuthAccount,
-    ListAccounts, ListAgents, ListApiKeys, ListMyInvitations, ListOrganizations, NewApiKey,
-    PollDeviceToken, RefreshSession, RequestEmailVerification, RequestPasswordReset,
-    RevokeOtherSessions, SendMagicLink, SendPhoneNumberOtp, SignInEmailPassword,
-    SignInOAuthAccount, SignOut, UpdatePhoneNumber, VerifyPhoneNumberOtp,
+    AdminDisableTwoFactor, AuthStorage as _, AuthenticateApiKey, BanUser, BeginTwoFactorEnrollment,
+    ChangePassword, ClaimInvitation, CompletePasswordReset, CreateApiKey,
+    CreateDeviceAuthorization, CreateInvitation, CreateOrganization, CurrentSession,
+    DisableTwoFactor, LinkOAuthAccount, ListAccounts, ListAgents, ListApiKeys, ListMyInvitations,
+    ListOrganizations, NewApiKey, PollDeviceToken, RefreshSession, RequestEmailVerification,
+    RequestPasswordReset, RevokeOtherSessions, RevokeSession, SendMagicLink, SendPhoneNumberOtp,
+    SignInEmailPassword, SignInOAuthAccount, SignOut, UnbanUser, UpdatePhoneNumber,
+    VerifyPhoneNumberOtp,
 };
 use auth_server::config::SocialProviderConfig;
 use auth_server::oauth::SocialState;
@@ -1203,6 +1204,21 @@ async fn a_text_signs_nobody_in_to_an_account_that_only_says_it_has_the_number()
     assert_ne!(signed_in.await.unwrap().user.id, their_id);
 }
 
+/// What the authenticator app with `secret` shows now.
+fn code_now(secret: String) -> String {
+    let secret = totp_rs::Secret::Encoded(secret).to_bytes().unwrap();
+    let app = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        secret,
+        None,
+        "me".into(),
+    );
+    app.unwrap().generate_current().unwrap()
+}
+
 impl Server {
     /// `id` as the database keeps it.
     fn is(&self, id: uuid::Uuid) -> String {
@@ -1243,26 +1259,15 @@ impl Server {
     /// And turned on, with a code from the app.
     async fn turn_second_factor_on(&self, session: &str) -> Vec<String> {
         let (secret, codes) = self.begin_second_factor(session).await;
-        let secret = totp_rs::Secret::Encoded(secret).to_bytes().unwrap();
-        let app = totp_rs::TOTP::new(
-            totp_rs::Algorithm::SHA1,
-            6,
-            1,
-            30,
-            secret,
-            None,
-            "me".into(),
-        );
-        let code = app.unwrap().generate_current().unwrap();
-        let page = self
-            .post(
-                "/account/two-factor/confirm",
-                session,
-                &format!("code={code}"),
-            )
-            .await;
+        let page = self.confirm_factor(session, &code_now(secret)).await;
         assert!(page.location.contains("ok="), "{}", page.location);
         codes
+    }
+
+    async fn confirm_factor(&self, session: &str, code: &str) -> Page {
+        let body = format!("code={code}");
+        self.post("/account/two-factor/confirm", session, &body)
+            .await
     }
 
     async fn second_factor(&self, session: &str, code: &str) -> Page {
@@ -2087,4 +2092,285 @@ async fn by_github(auth: &Engine, account_id: String) -> Result<String, AuthFlow
         user_agent: None,
     });
     signed_in.await.map(|bundle| bundle.token)
+}
+
+impl Server {
+    /// An admin's session.
+    async fn admin(&self) -> String {
+        let (admin, id) = self.sign_up("admin@example.test").await;
+        let made = self
+            .auth
+            .set_user_role_local_trusted(id, Some("admin".into()));
+        made.await.unwrap();
+        admin
+    }
+
+    async fn sign_out(&self, session: &str) {
+        let token = session.to_owned();
+        self.auth.sign_out(SignOut { token }).await.unwrap();
+    }
+
+    async fn renewed(&self, session: &str) -> String {
+        let token = session.to_owned();
+        let renewed = self.auth.refresh_session(RefreshSession { token }).await;
+        renewed.unwrap().token
+    }
+}
+
+/// A device's code is worth as much as the session that said yes to it.
+// r[verify auth.device.approval-session]
+#[tokio::test]
+async fn a_devices_code_ends_with_the_session_that_approved_it() {
+    for (how, stands) in [
+        ("another signs out", true),
+        ("renewed", true),
+        ("signs out", false),
+        ("ended from another", false),
+        ("renewed, then signs out", false),
+        ("both said yes, one signs out", true),
+    ] {
+        let server = server().await;
+        let (mine, _) = server.sign_up("me@example.test").await;
+        let other = server.sign_in("me@example.test").await;
+        let tv = server.tv().await;
+        assert!(server.approve(&mine, &tv).await);
+        match how {
+            "another signs out" => server.sign_out(&other).await,
+            "renewed" => _ = server.renewed(&mine).await,
+            "signs out" => server.sign_out(&mine).await,
+            "ended from another" => {
+                let token = mine.clone();
+                let bundle = server.auth.current_session(CurrentSession { token });
+                let end = RevokeSession {
+                    session_token: other.clone(),
+                    session_id: bundle.await.unwrap().session.id,
+                };
+                server.auth.revoke_session(end).await.unwrap();
+            }
+            "renewed, then signs out" => {
+                let new = server.renewed(&mine).await;
+                server.sign_out(&new).await;
+            }
+            _ => {
+                assert!(server.approve(&other, &tv).await);
+                server.sign_out(&other).await;
+            }
+        }
+        let signed_in = server.signs_in_on(tv).await;
+        assert_eq!(signed_in.is_some(), stands, "{how}");
+    }
+}
+
+// r[verify auth.admin.ban-keys]
+#[tokio::test]
+async fn a_banned_persons_keys_wait_for_the_ban_to_end() {
+    let server = server().await;
+    let admin = server.admin().await;
+    let (_, id) = server.sign_up("me@example.test").await;
+    let made = server
+        .auth
+        .create_api_key_local_trusted(id, NewApiKey::default());
+    let key = made.await.unwrap().key;
+    let works = async || {
+        let key = key.clone();
+        let used = server.auth.authenticate_api_key(AuthenticateApiKey { key });
+        used.await.map(|used| used.user.id)
+    };
+    assert_eq!(works().await, Ok(id));
+
+    let ban = |expires_at| BanUser {
+        session_token: admin.clone(),
+        user_id: id,
+        reason: None,
+        expires_at,
+    };
+    server.auth.ban_user(ban(None)).await.unwrap();
+    assert_eq!(works().await, Err(AuthFlowError::InvalidCredentials));
+    let unban = UnbanUser {
+        session_token: admin.clone(),
+        user_id: id,
+    };
+    server.auth.unban_user(unban).await.unwrap();
+    assert_eq!(works().await, Ok(id));
+    // One that has run out is over, too.
+    let past = chrono::Utc::now() - chrono::TimeDelta::minutes(1);
+    server.auth.ban_user(ban(Some(past))).await.unwrap();
+    assert_eq!(works().await, Ok(id));
+}
+
+// r[verify auth.admin.disable-two-factor]
+#[tokio::test]
+async fn an_admin_turns_off_a_second_factor_somebody_lost_and_nothing_else() {
+    let server = server().await;
+    let admin = server.admin().await;
+    let (me, id) = server.sign_up("me@example.test").await;
+    server.turn_second_factor_on(&me).await;
+    let off = |session: &str, user_id| AdminDisableTwoFactor {
+        session_token: session.to_owned(),
+        user_id,
+    };
+    // Not somebody else, and the person takes a code.
+    let (other, _) = server.sign_up("other@example.test").await;
+    for session in [&other, &me] {
+        let done = server.auth.admin_disable_two_factor(off(session, id)).await;
+        assert_eq!(done, Err(AuthFlowError::PermissionDenied));
+    }
+    // Nor an admin their own.
+    let token = admin.clone();
+    let bundle = server.auth.current_session(CurrentSession { token }).await;
+    let own = off(&admin, bundle.unwrap().user.id);
+    let done = server.auth.admin_disable_two_factor(own).await;
+    assert_eq!(done, Err(AuthFlowError::PermissionDenied));
+    let waits = server.log_in("me@example.test").await;
+    assert_eq!(waits.location, "/login/two-factor?return_to=/orgs");
+
+    let page = server.get("/admin/users", &admin).await;
+    assert_eq!(page.body.matches("Turn 2FA off").count(), 1);
+    let form = format!("user_id={id}");
+    let done = server.post("/admin/users/second-factor-off", &admin, &form);
+    let done = done.await;
+    assert!(done.location.contains("ok="), "{}", done.location);
+
+    assert_eq!(server.rows("auth_two_factors").await, 0);
+    assert!(server.stands(&me).await, "who is signed in stays so");
+    assert!(
+        !server.stands(&waits.session).await,
+        "who waits does not get in"
+    );
+    assert_eq!(server.log_in("me@example.test").await.location, "/orgs");
+}
+
+// r[verify auth.twofactor.backup-codes-single-use]
+#[tokio::test]
+async fn a_backup_code_lets_one_in_however_many_bring_it_at_once() {
+    let server = server().await;
+    let (me, _) = server.sign_up("me@example.test").await;
+    let codes = server.turn_second_factor_on(&me).await;
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        waits.push(server.log_in("me@example.test").await.session);
+    }
+    let all = waits.iter().map(|it| server.second_factor(it, &codes[0]));
+    let pages = futures::future::join_all(all).await;
+    let in_now = pages.iter().filter(|page| page.location == "/orgs").count();
+    assert_eq!(in_now, 1);
+    // And two that bring two codes at once both get in, each code gone.
+    let (one, two) = tokio::join!(
+        server.log_in("me@example.test"),
+        server.log_in("me@example.test")
+    );
+    let (one, two) = tokio::join!(
+        server.second_factor(&one.session, &codes[1]),
+        server.second_factor(&two.session, &codes[2])
+    );
+    assert_eq!([one.location, two.location], ["/orgs", "/orgs"]);
+    for used in &codes[..3] {
+        let again = server.log_in("me@example.test").await.session;
+        let page = server.second_factor(&again, used).await;
+        assert_ne!(page.location, "/orgs");
+    }
+}
+
+// r[verify auth.twofactor.rate-limit]
+#[tokio::test]
+async fn guesses_at_a_second_factor_are_each_counted_however_many_come_at_once() {
+    let server = server().await;
+    let (me, id) = server.sign_up("me@example.test").await;
+    let codes = server.turn_second_factor_on(&me).await;
+    let waits = server.log_in("me@example.test").await.session;
+    let guesses = (0..12).map(|_| server.second_factor(&waits, "000000"));
+    futures::future::join_all(guesses).await;
+    // Five were looked at, and no more: not even the right one is now.
+    let page = server.second_factor(&waits, &codes[0]).await;
+    assert_ne!(page.location, "/orgs");
+    let store = AuthSeaOrmStorage::new(server.db.clone());
+    let factor = store.find_two_factor_by_user_id(id).await.unwrap();
+    assert_eq!(factor.unwrap().attempt_count, 13);
+}
+
+// r[verify auth.twofactor.rate-limit]
+#[tokio::test]
+async fn a_second_factor_that_is_on_is_not_confirmed_again() {
+    let server = server().await;
+    let (me, _) = server.sign_up("me@example.test").await;
+    let (secret, _) = server.begin_second_factor(&me).await;
+    let right = code_now(secret);
+    let page = server.confirm_factor(&me, &right).await;
+    assert!(page.location.contains("ok="), "{}", page.location);
+
+    // A right code and a wrong one get the same answer.
+    let again = server.confirm_factor(&me, &right).await.location;
+    assert!(
+        again.ends_with("error=Two-factor%20is%20on%20already."),
+        "{again}"
+    );
+    assert_eq!(server.confirm_factor(&me, "000000").await.location, again);
+}
+
+const ADMIN_FORMS: [&str; 7] = [
+    "/admin/users/role",
+    "/admin/users/second-factor-off",
+    "/admin/users/ban",
+    "/admin/users/unban",
+    "/admin/users/delete",
+    "/admin/users/impersonate",
+    "/admin/stop-impersonating",
+];
+
+// r[verify auth.security.admin-forms]
+#[tokio::test]
+async fn an_admins_form_sent_from_another_site_does_nothing() {
+    let server = server().await;
+    let admin = server.admin().await;
+    let (_, id) = server.sign_up("me@example.test").await;
+    let form = format!("user_id={id}&role=admin");
+    let from = |site: &str, path: &str| Request::post(path).header("sec-fetch-site", site);
+    for path in ADMIN_FORMS {
+        let page = server.page(from("same-site", path), &admin, &form).await;
+        assert_eq!(page.status, StatusCode::FORBIDDEN, "{path}");
+        assert!(page.session.is_empty(), "{path}");
+    }
+    let me = async || server.auth.storage.find_user_by_id(id).await;
+    let before = me().await.unwrap().unwrap();
+    assert_eq!((before.role, before.banned), (None, false));
+
+    let own = from("same-origin", ADMIN_FORMS[0]);
+    let page = server.page(own, &admin, &form).await;
+    assert!(page.location.contains("ok="), "{}", page.location);
+    let after = me().await.unwrap().unwrap();
+    assert_eq!(after.role.as_deref(), Some("admin"));
+}
+
+// r[verify auth.admin.own-session]
+#[tokio::test]
+async fn an_admin_signed_in_as_another_goes_back_before_managing_people() {
+    let server = server().await;
+    let admin = server.admin().await;
+    let (_, other) = server.sign_up("other@example.test").await;
+    let (_, me) = server.sign_up("me@example.test").await;
+    let form = format!("user_id={other}&role=admin");
+    let made = server.post(ADMIN_FORMS[0], &admin, &form).await;
+    assert!(made.location.contains("ok="), "{}", made.location);
+    let posing = server.post("/admin/users/impersonate", &admin, &form).await;
+    let posing = posing.session;
+    assert!(server.stands(&posing).await);
+
+    let form = format!("user_id={me}&role=admin");
+    for path in ADMIN_FORMS.iter().filter(|path| path.contains("/users/")) {
+        let page = server.post(path, &posing, &form).await;
+        assert!(page.location.contains("error="), "{path} {}", page.location);
+    }
+    let person = server.auth.storage.find_user_by_id(me).await;
+    let person = person.unwrap().unwrap();
+    assert_eq!((person.role, person.banned), (None, false));
+
+    // The page offers the way back, and nobody to manage.
+    let page = server.get("/admin/users", &posing).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Stop impersonating"));
+    assert!(!page.body.contains("me@example.test"));
+    server.post("/admin/stop-impersonating", &posing, "").await;
+    assert!(!server.stands(&posing).await);
+    let page = server.get("/admin/users", &admin).await;
+    assert!(page.body.contains("me@example.test"));
 }

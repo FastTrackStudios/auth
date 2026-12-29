@@ -116,7 +116,7 @@ test.describe("the sign-in form", () => {
     };
 
     await send(other);
-    await expect(page.getByRole("heading", { name: "Sign in from this page" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Nothing was done" })).toBeVisible();
     await page.goto("/account");
     await expect(page).toHaveURL(/\/login/);
 

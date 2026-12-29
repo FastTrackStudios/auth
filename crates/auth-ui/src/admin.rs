@@ -9,22 +9,21 @@
 //!
 //! This is the smallest set of controls that resolves a support ticket:
 //! find the person, see whether they are banned, change their role, ban
-//! or unban, sign in as them, delete them. There is no bulk action and
-//! no filter beyond paging, because every one of these is destructive
-//! or privileged, and a screen that makes them fast makes mistakes
-//! fast.
+//! or unban, turn off a second factor they lost, sign in as them, delete
+//! them. There is no bulk action and no filter beyond paging, because
+//! every one of these is destructive or privileged, and a screen that
+//! makes them fast makes mistakes fast.
 //!
 //! # Impersonation
 //!
 //! It replaces the operator's own session cookie with one for the other
 //! person, and the engine records who did it. Stopping returns to the
-//! operator's own session. The banner is not decoration: without it, a
-//! forgotten impersonation is an operator doing damage under somebody
-//! else's name in every audit log downstream.
+//! operator's own session. Until then this screen offers nothing else:
+//! what an operator does here is recorded under their own name.
 
 use architect_auth::{
-    AuthStorage, AuthorizeAdmin, BanUser, CurrentSession, ImpersonateUser, ListUsers, RemoveUser,
-    SetUserRole, StopImpersonating, UnbanUser,
+    AdminDisableTwoFactor, AuthStorage, AuthorizeAdmin, BanUser, CurrentSession, ImpersonateUser,
+    ListUsers, RemoveUser, SetUserRole, StopImpersonating, UnbanUser,
 };
 use axum::Form;
 use axum::extract::{Query, State};
@@ -92,6 +91,13 @@ where
     let Some(token) = token_of(&headers, &state.cookie) else {
         return sign_in_first(PATH);
     };
+    let now = CurrentSession {
+        token: token.clone(),
+    };
+    let now = state.auth.current_session(now).await;
+    if now.is_ok_and(|now| now.session.impersonated_by.is_some()) {
+        return as_somebody_else();
+    }
     // The gate is here rather than on the router so a demotion takes
     // effect on the next click.
     let Ok(admin) = state
@@ -107,7 +113,7 @@ where
     let Ok(listed) = state
         .auth
         .list_users(ListUsers {
-            session_token: token.clone(),
+            session_token: token,
             offset,
             limit: PAGE_SIZE,
         })
@@ -115,12 +121,6 @@ where
     else {
         return forbidden();
     };
-    let session = state
-        .auth
-        .current_session(CurrentSession { token })
-        .await
-        .ok();
-
     let Some(nav) = Nav::build(&state, &headers, PATH).await else {
         return sign_in_first(PATH);
     };
@@ -154,9 +154,6 @@ where
                     .collect::<Vec<_>>(),
                 total: listed.total,
                 offset,
-                impersonating: session
-                    .and_then(|s| s.session.impersonated_by)
-                    .is_some(),
                 flash: Flash::from_query(q.ok.as_deref(), q.error.as_deref()),
             }
         },
@@ -189,6 +186,31 @@ where
         .await
     {
         Ok(_) => flash_to(PATH, &Flash::Ok("Role updated.".into())),
+        Err(error) => flash_to(PATH, &Flash::Error(message(&error))),
+    }
+}
+
+/// `POST /admin/users/second-factor-off`
+pub async fn second_factor_off<S>(
+    State(state): State<UiState<S>>,
+    headers: HeaderMap,
+    Form(form): Form<UserForm>,
+) -> Response
+where
+    S: AuthStorage,
+{
+    let Some(token) = token_of(&headers, &state.cookie) else {
+        return sign_in_first(PATH);
+    };
+    match state
+        .auth
+        .admin_disable_two_factor(AdminDisableTwoFactor {
+            session_token: token,
+            user_id: form.user_id,
+        })
+        .await
+    {
+        Ok(()) => flash_to(PATH, &Flash::Ok("Second factor turned off.".into())),
         Err(error) => flash_to(PATH, &Flash::Error(message(&error))),
     }
 }
@@ -417,6 +439,22 @@ fn forbidden() -> Response {
         .into_response()
 }
 
+/// What an operator who is signed in as somebody else finds here: the way
+/// back.
+fn as_somebody_else() -> Response {
+    let page = document(
+        "Users",
+        rsx! {
+            h1 { "{impersonation_notice()}" }
+            p { class: "sub", "Go back to your own account to manage people." }
+            form { method: "post", action: "/admin/stop-impersonating",
+                button { r#type: "submit", "Stop impersonating" }
+            }
+        },
+    );
+    page.into_response()
+}
+
 /// The banner every page would show while impersonating, if the host
 /// app renders it. Exposed so an embedder can use the same wording.
 #[must_use]
@@ -425,30 +463,12 @@ pub const fn impersonation_notice() -> &'static str {
 }
 
 #[component]
-#[allow(clippy::fn_params_excessive_bools)]
-fn UsersView(
-    rows: Vec<UserRow>,
-    total: usize,
-    offset: usize,
-    impersonating: bool,
-    flash: Option<Flash>,
-) -> Element {
+fn UsersView(rows: Vec<UserRow>, total: usize, offset: usize, flash: Option<Flash>) -> Element {
     let shown = rows.len();
     let next = offset.saturating_add(PAGE_SIZE);
     let previous = offset.saturating_sub(PAGE_SIZE);
     rsx! {
         FlashLine { flash }
-
-        if impersonating {
-            section { class: "panel minted",
-                p { class: "error", role: "alert",
-                    "You are signed in as someone else. Everything you do is recorded against them."
-                }
-                form { method: "post", action: "/admin/stop-impersonating", class: "inline",
-                    button { r#type: "submit", "Stop impersonating" }
-                }
-            }
-        }
 
         section { class: "panel",
         div { class: "wide",
@@ -512,6 +532,12 @@ fn UsersView(
                                     input { r#type: "hidden", name: "user_id", value: "{row.id}" }
                                     input { name: "reason", placeholder: "reason", "aria-label": "Ban reason for {row.email}" }
                                     button { r#type: "submit", class: "link", "Ban" }
+                                }
+                            }
+                            if row.two_factor && !row.is_you {
+                                form { method: "post", action: "{PATH}/second-factor-off", class: "inline",
+                                    input { r#type: "hidden", name: "user_id", value: "{row.id}" }
+                                    button { r#type: "submit", class: "link", "Turn 2FA off" }
                                 }
                             }
                             if !row.is_you {

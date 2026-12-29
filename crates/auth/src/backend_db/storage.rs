@@ -90,16 +90,31 @@ impl AuthSeaOrmStorage {
 
 type Work<'t, T> = Pin<Box<dyn Future<Output = Result<T, NotSetUp>> + Send + 't>>;
 
-pub(super) fn verification(input: AuthVerificationCreate) -> AuthVerificationActiveModel {
+/// Refuses `value` if it would say yes to a device: those are [`Held`]'s.
+///
+/// [`Held`]: super::held::Held
+fn no_yes(value: &str) -> Result<(), sea_orm::DbErr> {
+    if value.starts_with(APPROVED) {
+        let why = "only `set_up` approves a device code";
+        return Err(sea_orm::DbErr::Custom(why.into()));
+    }
+    Ok(())
+}
+
+/// The row of `input`, which is [no yes to a device](no_yes).
+pub(super) fn verification(
+    input: AuthVerificationCreate,
+) -> Result<AuthVerificationActiveModel, sea_orm::DbErr> {
+    no_yes(&input.value_hash)?;
     let now = Utc::now();
-    AuthVerificationActiveModel {
+    Ok(AuthVerificationActiveModel {
         id: Set(Uuid::new_v4()),
         identifier: Set(input.identifier),
         value_hash: Set(input.value_hash),
         expires_at: Set(input.expires_at),
         created_at: Set(now),
         updated_at: Set(now),
-    }
+    })
 }
 
 // By value: error-mapping adapters for `map_err`.
@@ -660,11 +675,8 @@ impl AuthStorage for AuthSeaOrmStorage {
         &self,
         input: AuthVerificationCreate,
     ) -> Result<AuthVerification, AuthFlowError> {
-        if input.value_hash.starts_with(APPROVED) {
-            let why = "only `set_up` approves a device code";
-            return Err(AuthFlowError::Internal(why.into()));
-        }
         verification(input)
+            .map_err(map_db_err)?
             .insert(&self.db)
             .await
             .map(AuthVerification::from)
@@ -770,6 +782,7 @@ impl AuthStorage for AuthSeaOrmStorage {
         expected_value_hash: &str,
         new_value_hash: &str,
     ) -> Result<bool, AuthFlowError> {
+        no_yes(new_value_hash).map_err(map_db_err)?;
         // One conditional UPDATE: the database decides the one winner.
         AuthVerificationEntity::update_many()
             .col_expr(
@@ -1347,7 +1360,7 @@ impl AuthStorage for AuthSeaOrmStorage {
             .transaction::<_, (), sea_orm::DbErr>(|txn| {
                 Box::pin(async move {
                     if let Some(mark) = mark {
-                        verification(mark).insert(txn).await?;
+                        verification(mark)?.insert(txn).await?;
                     }
                     app_devices::end(txn, AuthAppDeviceColumn::SignIn.eq(sign_in))
                         .await
@@ -1966,24 +1979,20 @@ impl AuthStorage for AuthSeaOrmStorage {
             .map_err(map_db_err)
     }
 
-    async fn update_two_factor_backup_codes(
+    async fn take_two_factor_backup_code(
         &self,
-        user_id: Uuid,
-        backup_codes_hash: Option<String>,
-    ) -> Result<(), AuthFlowError> {
-        let two_factor = AuthTwoFactorEntity::find()
-            .filter(AuthTwoFactorColumn::UserId.eq(user_id))
-            .one(&self.db)
+        id: Uuid,
+        had: &str,
+        left: Option<String>,
+    ) -> Result<bool, AuthFlowError> {
+        AuthTwoFactorEntity::update_many()
+            .col_expr(AuthTwoFactorColumn::BackupCodesHash, Expr::value(left))
+            .col_expr(AuthTwoFactorColumn::UpdatedAt, Expr::value(Utc::now()))
+            .filter(AuthTwoFactorColumn::Id.eq(id))
+            .filter(AuthTwoFactorColumn::BackupCodesHash.eq(had))
+            .exec(&self.db)
             .await
-            .map_err(map_db_err)?
-            .ok_or(AuthFlowError::InvalidCredentials)?;
-        let mut active: AuthTwoFactorActiveModel = two_factor.into();
-        active.backup_codes_hash = Set(backup_codes_hash);
-        active.updated_at = Set(Utc::now());
-        active
-            .update(&self.db)
-            .await
-            .map(|_| ())
+            .map(|taken| taken.rows_affected == 1)
             .map_err(map_db_err)
     }
 
@@ -1992,26 +2001,35 @@ impl AuthStorage for AuthSeaOrmStorage {
         user_id: Uuid,
         window_start: DateTime<Utc>,
     ) -> Result<i64, AuthFlowError> {
-        let two_factor = AuthTwoFactorEntity::find()
-            .filter(AuthTwoFactorColumn::UserId.eq(user_id))
-            .one(&self.db)
+        self.db
+            .transaction::<_, Option<i64>, sea_orm::DbErr>(move |txn| {
+                Box::pin(async move {
+                    // Counted in the row itself, which is this transaction's
+                    // from here on: what's read next is this one's number.
+                    let one_more = Expr::col(AuthTwoFactorColumn::AttemptCount).add(1);
+                    // `updated_at` is stamped by every increment, so it is
+                    // when the last failure was. Older than the window means
+                    // the run of failures has lapsed and this one starts a
+                    // new run.
+                    let count = Expr::case(
+                        Expr::col(AuthTwoFactorColumn::UpdatedAt).gte(window_start),
+                        one_more,
+                    )
+                    .finally(1);
+                    AuthTwoFactorEntity::update_many()
+                        .col_expr(AuthTwoFactorColumn::AttemptCount, count.into())
+                        .col_expr(AuthTwoFactorColumn::UpdatedAt, Expr::value(Utc::now()))
+                        .filter(AuthTwoFactorColumn::UserId.eq(user_id))
+                        .exec(txn)
+                        .await?;
+                    let its = AuthTwoFactorColumn::UserId.eq(user_id);
+                    let now = AuthTwoFactorEntity::find().filter(its).one(txn).await?;
+                    Ok(now.map(|now| now.attempt_count))
+                })
+            })
             .await
-            .map_err(map_db_err)?
-            .ok_or(AuthFlowError::InvalidCredentials)?;
-        // `updated_at` is stamped by every increment, so it is when the
-        // last failure was. Older than the window means the run of
-        // failures has lapsed and this one starts a new run.
-        let previous = if two_factor.updated_at >= window_start {
-            two_factor.attempt_count
-        } else {
-            0
-        };
-        let next = previous.saturating_add(1);
-        let mut active: AuthTwoFactorActiveModel = two_factor.into();
-        active.attempt_count = Set(next);
-        active.updated_at = Set(Utc::now());
-        active.update(&self.db).await.map_err(map_db_err)?;
-        Ok(next)
+            .map_err(map_txn_err)?
+            .ok_or(AuthFlowError::InvalidCredentials)
     }
 
     async fn reset_two_factor_attempts(&self, user_id: Uuid) -> Result<(), AuthFlowError> {
@@ -2042,5 +2060,12 @@ mod contract_tests {
     fn the_database_backend_implements_the_storage_contract() {
         fn implements<T: crate::storage::AuthStorage>() {}
         implements::<super::AuthSeaOrmStorage>();
+    }
+
+    // r[verify auth.verify.ways-in-held]
+    #[test]
+    fn no_stored_value_says_yes_to_a_device() {
+        assert!(super::no_yes("approved:somebody:a-session").is_err());
+        assert!(super::no_yes("pending").is_ok());
     }
 }

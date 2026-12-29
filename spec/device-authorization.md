@@ -18,6 +18,11 @@ r[auth.device.approve-deny]
 User-code approval MUST require an authenticated session, and denial MUST
 cause device polling to fail without issuing a session.
 
+r[auth.device.approval-session]
+An approval MUST stand only while the session it was given in does: once that
+session is signed out, revoked or expired, the device MUST be issued none. A
+session that is renewed takes its approvals with it.
+
 r[auth.device.polling]
 Polling before approval MUST return authorization-pending semantics, and
 polling faster than the issued interval MUST return slow-down semantics.

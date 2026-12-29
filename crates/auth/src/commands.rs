@@ -1593,6 +1593,13 @@ pub struct AdminSetUserPassword {
     pub new_password: String,
 }
 
+/// Turn the second factor of somebody who lost it off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminDisableTwoFactor {
+    pub session_token: String,
+    pub user_id: Uuid,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BanUser {
     pub session_token: String,

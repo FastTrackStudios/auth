@@ -23,7 +23,7 @@ use crate::backend_db::{
     AuthSessionActiveModel, AuthSessionColumn as Session, AuthSessionEntity, AuthSessionModel,
     AuthUserEntity, AuthUserModel, AuthVerificationColumn as Verification, AuthVerificationEntity,
 };
-use crate::flows::device_authorization::{STATUS_PREFIX, approved_by};
+use crate::flows::device_authorization::{STATUS_PREFIX, Yes, approved_by};
 
 /// How long a login and what it introduced are remembered: far longer than
 /// it may introduce anything. One that is forgotten is old.
@@ -68,7 +68,7 @@ pub(super) async fn end_sessions_of(held: &Held<'_>, except: Option<Uuid>) -> Re
     let (db, user_id) = (held.txn(), held.id());
     AuthVerificationEntity::delete_many()
         .filter(Verification::Identifier.starts_with(STATUS_PREFIX))
-        .filter(Verification::ValueHash.eq(approved_by(user_id)))
+        .filter(Verification::ValueHash.starts_with(approved_by(user_id)))
         .exec(db)
         .await?;
     let mut sessions = Condition::all().add(Session::UserId.eq(user_id));
@@ -80,7 +80,8 @@ pub(super) async fn end_sessions_of(held: &Held<'_>, except: Option<Uuid>) -> Re
     end_sessions(db, sessions, devices).await
 }
 
-/// `new` takes the place of `old`: with its login and its devices.
+/// `new` takes the place of `old`: with its login, its devices, and the device
+/// codes it said yes to.
 pub(super) async fn renew_session<C: ConnectionTrait>(
     db: &C,
     old: AuthSessionModel,
@@ -92,6 +93,20 @@ pub(super) async fn renew_session<C: ConnectionTrait>(
         .col_expr(Device::LoginEndsAt, Expr::value(new.expires_at))
         .filter(Device::SessionId.eq(old.id))
         .filter(Device::EndedAt.is_null())
+        .exec(db)
+        .await?;
+    let was = Yes {
+        user_id: old.user_id,
+        session: old.id,
+    };
+    let is = Yes {
+        session: new.id,
+        ..was
+    };
+    AuthVerificationEntity::update_many()
+        .col_expr(Verification::ValueHash, Expr::value(is.text()))
+        .filter(Verification::Identifier.starts_with(STATUS_PREFIX))
+        .filter(Verification::ValueHash.eq(was.text()))
         .exec(db)
         .await?;
     let mut old: AuthSessionActiveModel = old.into();
