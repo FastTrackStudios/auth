@@ -168,7 +168,7 @@ where
                 },
             )
         }
-        Err(error) => flash_to(PATH, &Flash::Error(message(&error))),
+        Err(error) => crate::confirm::refused(PATH, &error),
     }
 }
 

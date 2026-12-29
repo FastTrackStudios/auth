@@ -76,7 +76,7 @@ where
     crate::settings::document(
         "Confirm it's you",
         "Confirm it's you",
-        "Before a way to sign in is added or changed.",
+        "Before a way into your account is added or changed.",
         &nav,
         rsx! {
             ConfirmView {

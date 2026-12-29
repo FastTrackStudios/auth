@@ -257,7 +257,7 @@ where
         .await
     {
         Ok(_) => flash_to("/orgs", &Flash::Ok("Agent linked.".into())),
-        Err(error) => flash_to("/orgs", &Flash::Error(message(&error))),
+        Err(error) => crate::confirm::refused("/orgs", &error),
     }
 }
 

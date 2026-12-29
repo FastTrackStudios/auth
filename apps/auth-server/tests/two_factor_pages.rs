@@ -171,8 +171,25 @@ fn totp_code(secret: &str) -> String {
     .unwrap()
 }
 
+/// Confirm it's them, as a way into the account being added asks.
+async fn confirm(app: &axum::Router, token: &str) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/account/confirm")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("password=correct+horse+battery+staple"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
 /// Enrol and confirm, returning the secret and the backup codes.
 async fn enrolled(app: &axum::Router, token: &str) -> (String, Vec<String>) {
+    confirm(app, token).await;
     let response = app
         .clone()
         .oneshot(
